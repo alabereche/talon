@@ -346,7 +346,7 @@ impl McpServer {
             (
                 "instructions",
                 JsonValue::from(
-                    "TALON Senior Engineer Computer-Use MCP Server: always start with desktop_inspect, engage window_lock (Focus-Lock) before mutating UI input, call wait_screen_stable after transitions, use som_id targeting on mouse_click, honor Safety Firewall HMAC confirmation tokens via safety_confirm, and stop immediately if the Human Takeover Kill-Switch trips.",
+                    "TALON Senior Engineer Computer-Use MCP Server: always start with desktop_inspect, engage window_lock (Focus-Lock) before mutating UI input, batch related click/type/hotkey/wait steps with action_sequence for fast single-round-trip human execution, call wait_screen_stable after transitions, use som_id targeting on mouse_click, honor Safety Firewall HMAC confirmation tokens via safety_confirm, and stop immediately if the Human Takeover Kill-Switch trips.",
                 ),
             ),
         ]))

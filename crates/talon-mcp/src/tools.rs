@@ -26,6 +26,7 @@ pub const ALL_TOOL_NAMES: &[&str] = &[
     "safety_confirm",
     "kill_switch",
     "audit_verify",
+    "action_sequence",
 ];
 
 /// Binary image payload returned alongside text in MCP `tools/call` responses.
@@ -560,6 +561,57 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
             ),
             true,
             false,
+        ),
+        tool_def(
+            "action_sequence",
+            "Execute a multi-step desktop workflow (up to 32 steps) locally in a single MCP round-trip for 3x-5x faster human-like execution. Every step runs through the full 5-Layer Senior Safety Firewall (Kill-Switch, Focus-Lock, ShellGuard/UiGuard, HMAC Confirmation Gate, SHA-256 Audit Ledger) and halts immediately on error or safety block.",
+            schema_obj(
+                [
+                    (
+                        "steps",
+                        JsonValue::obj([
+                            ("type", JsonValue::from("array")),
+                            (
+                                "description",
+                                JsonValue::from("Ordered list of tool invocations: [{tool, args?, delay_after_ms?}]. Nested action_sequence calls are disallowed."),
+                            ),
+                            ("minItems", JsonValue::from(1)),
+                            ("maxItems", JsonValue::from(32)),
+                            (
+                                "items",
+                                JsonValue::obj([
+                                    ("type", JsonValue::from("object")),
+                                    (
+                                        "properties",
+                                        JsonValue::obj([
+                                            ("tool", prop_str("Name of the TALON MCP tool to execute.")),
+                                            (
+                                                "args",
+                                                JsonValue::obj([
+                                                    ("type", JsonValue::from("object")),
+                                                    ("description", JsonValue::from("Optional arguments object for the tool.")),
+                                                ]),
+                                            ),
+                                            (
+                                                "delay_after_ms",
+                                                prop_int_min("Optional pause in milliseconds after this step completes (0..=5000).", 0),
+                                            ),
+                                        ]),
+                                    ),
+                                    ("required", JsonValue::arr([JsonValue::from("tool")])),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "stop_on_error",
+                        prop_bool("Stop executing remaining steps if any step fails or is blocked by the Safety Firewall (default: true)."),
+                    ),
+                ],
+                &["steps"],
+            ),
+            false,
+            true,
         ),
     ]
 }

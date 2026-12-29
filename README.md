@@ -7,7 +7,7 @@
 ## Key Highlights
 
 - **Zero External Crate Dependencies**: Compiles 100% offline with pure Rust `std` + optional native C11 acceleration.
-- **22 Computer-Use MCP Tools**: Hybrid visual + accessibility inspection (`Set-of-Mark`), smooth human-like cubic Bezier mouse motion, paced bilingual Unicode typing (**Arabic + English**), window management, clipboard, guarded shell execution, voice intent compilation, and tamper-evident audit verification.
+- **23 Computer-Use MCP Tools**: Hybrid visual + accessibility inspection (`Set-of-Mark`), snappy Fitts's Law cubic Bezier mouse motion with wall-clock pacing, smart hybrid bilingual Unicode typing (**Arabic + English**), single-round-trip multi-step batching (`action_sequence`), window management, clipboard, guarded shell execution, voice intent compilation, and tamper-evident audit verification.
 - **5-Layer Senior Safety Firewall**:
   1. **Human Takeover Kill-Switch**: Halts automation immediately on physical mouse displacement, panic corner, or vocal stop (`توقف` / `stop`).
   2. **Focus-Lock**: Locks mutating UI actions to a verified target window (ID/PID/class/title) to stop focus-stealing popups.
@@ -106,10 +106,11 @@ On Windows, you can also run `scripts\install-antigravity-mcp.ps1` (it backs up 
 
 ---
 
-## 22 MCP Tools
+## 23 MCP Tools
 
 - **Vision & Inspection**: `desktop_inspect`, `screen_capture`, `wait_screen_stable`, `find_template`
 - **Mouse & Keyboard**: `mouse_move`, `mouse_click`, `mouse_drag`, `mouse_scroll`, `keyboard_type`, `keyboard_hotkey`
+- **High-Speed Batching**: `action_sequence` (executes up to 32 guarded steps locally in a single MCP round-trip)
 - **Window & Desktop**: `window_list`, `window_focus`, `window_lock`, `clipboard_get`, `clipboard_set`, `app_launch`
 - **Shell & Voice**: `shell_exec`, `voice_command`
 - **Safety & Audit**: `safety_status`, `safety_confirm`, `kill_switch`, `audit_verify`

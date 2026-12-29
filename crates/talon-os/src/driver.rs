@@ -246,10 +246,18 @@ impl DesktopController {
         let total = trajectory.len();
         let mut expected = start;
         let mut visited = Vec::with_capacity(total);
+        let motion_start = std::time::Instant::now();
+        let mut target_elapsed_us = 0u64;
 
         for (index, wp) in trajectory.iter().enumerate() {
             if wp.delay_us > 0 {
-                thread::sleep(Duration::from_micros(wp.delay_us));
+                target_elapsed_us = target_elapsed_us.saturating_add(wp.delay_us);
+                let elapsed_us = motion_start.elapsed().as_micros() as u64;
+                if let Some(remaining_us) = target_elapsed_us.checked_sub(elapsed_us) {
+                    if remaining_us >= 500 {
+                        thread::sleep(Duration::from_micros(remaining_us));
+                    }
+                }
             }
             let actual = self.driver.get_cursor_position()?;
             let next = clamp_pt(Point::new(wp.x, wp.y));

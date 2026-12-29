@@ -1449,6 +1449,7 @@ impl TalonEngine {
             "safety_confirm" => self.exec_safety_confirm(&norm_args),
             "kill_switch" => self.exec_kill_switch(&norm_args),
             "audit_verify" => self.exec_audit_verify(&norm_args),
+            "action_sequence" => self.exec_action_sequence(&norm_args),
             _ => (
                 err_outcome(tool, format!("unhandled tool '{}'", tool)),
                 false,
@@ -3311,6 +3312,199 @@ impl TalonEngine {
                 } else {
                     Some("SHA-256 audit ledger integrity verification failed".to_string())
                 },
+            },
+            false,
+            false,
+        )
+    }
+
+    fn exec_action_sequence(&self, args: &JsonValue) -> (ToolCallOutcome, bool, bool) {
+        const MAX_SEQUENCE_STEPS: usize = 32;
+        const MAX_STEP_DELAY_MS: u64 = 5_000;
+
+        let Some(steps) = args.get_arr("steps") else {
+            return (
+                err_outcome(
+                    "action_sequence",
+                    "missing or invalid array parameter 'steps'".to_string(),
+                ),
+                false,
+                false,
+            );
+        };
+        if steps.is_empty() {
+            return (
+                err_outcome(
+                    "action_sequence",
+                    "parameter 'steps' must contain at least one step".to_string(),
+                ),
+                false,
+                false,
+            );
+        }
+        if steps.len() > MAX_SEQUENCE_STEPS {
+            return (
+                err_outcome(
+                    "action_sequence",
+                    format!(
+                        "parameter 'steps' exceeds maximum of {} steps",
+                        MAX_SEQUENCE_STEPS
+                    ),
+                ),
+                false,
+                false,
+            );
+        }
+
+        let stop_on_error = match opt_bool_arg(args, "stop_on_error") {
+            Ok(v) => v.unwrap_or(true),
+            Err(e) => return (err_outcome("action_sequence", e.to_string()), false, false),
+        };
+
+        // Pre-validate every step schema before executing anything.
+        let mut parsed_steps: Vec<(String, JsonValue, u64)> = Vec::with_capacity(steps.len());
+        for (idx, item) in steps.iter().enumerate() {
+            let Some(step_tool) = item.get_str("tool") else {
+                return (
+                    err_outcome(
+                        "action_sequence",
+                        format!("step[{}] is missing string field 'tool'", idx),
+                    ),
+                    false,
+                    false,
+                );
+            };
+            if step_tool == "action_sequence" {
+                return (
+                    err_outcome(
+                        "action_sequence",
+                        format!("step[{}]: nested 'action_sequence' calls are not allowed", idx),
+                    ),
+                    false,
+                    false,
+                );
+            }
+            if !is_known_tool(step_tool) {
+                return (
+                    err_outcome(
+                        "action_sequence",
+                        format!("step[{}]: unknown TALON MCP tool '{}'", idx, step_tool),
+                    ),
+                    false,
+                    false,
+                );
+            }
+            let step_args = match item.get("args") {
+                None | Some(JsonValue::Null) => JsonValue::Object(Default::default()),
+                Some(v @ JsonValue::Object(_)) => v.clone(),
+                Some(_) => {
+                    return (
+                        err_outcome(
+                            "action_sequence",
+                            format!("step[{}]: 'args' must be a JSON object", idx),
+                        ),
+                        false,
+                        false,
+                    );
+                }
+            };
+            let delay_ms = match opt_u64_arg(item, "delay_after_ms") {
+                Ok(v) => v.unwrap_or(0).min(MAX_STEP_DELAY_MS),
+                Err(e) => {
+                    return (
+                        err_outcome("action_sequence", format!("step[{}]: {}", idx, e)),
+                        false,
+                        false,
+                    );
+                }
+            };
+            parsed_steps.push((step_tool.to_string(), step_args, delay_ms));
+        }
+
+        let mut step_results = Vec::with_capacity(parsed_steps.len());
+        let mut last_images = Vec::new();
+        let mut all_ok = true;
+        let mut first_error: Option<String> = None;
+        let mut last_blocking_safety: Option<SafetyVerdict> = None;
+        let mut aborted_at: Option<usize> = None;
+
+        for (idx, (step_tool, step_args, delay_ms)) in parsed_steps.iter().enumerate() {
+            let sub = self.call_tool(step_tool, step_args);
+            let step_ok = sub.ok;
+            if !sub.images.is_empty() {
+                last_images = sub.images.clone();
+            }
+            if !step_ok {
+                all_ok = false;
+                if first_error.is_none() {
+                    first_error = sub
+                        .error_message
+                        .clone()
+                        .or_else(|| Some(format!("step[{}] '{}' failed", idx, step_tool)));
+                }
+                if let Some(ref sv) = sub.safety {
+                    if !sv.allowed {
+                        last_blocking_safety = Some(sv.clone());
+                    }
+                }
+            }
+            step_results.push(JsonValue::obj([
+                ("index", JsonValue::from(idx as u64)),
+                ("tool", JsonValue::from(step_tool.as_str())),
+                ("ok", JsonValue::from(step_ok)),
+                ("latency_us", JsonValue::from(sub.latency_us)),
+                ("result", sub.result),
+                (
+                    "safety",
+                    sub.safety.map(|v| v.to_json()).unwrap_or(JsonValue::Null),
+                ),
+                ("error", JsonValue::from(sub.error_message)),
+            ]));
+
+            if self.firewall.is_kill_switch_tripped() || (!step_ok && stop_on_error) {
+                aborted_at = Some(idx);
+                break;
+            }
+
+            if *delay_ms > 0 && idx + 1 < parsed_steps.len() {
+                thread::sleep(Duration::from_millis(*delay_ms));
+            }
+        }
+
+        let completed = step_results.len();
+        let safety = last_blocking_safety.unwrap_or_else(|| {
+            SafetyVerdict::allow(
+                "ACTION-SEQUENCE",
+                format!(
+                    "executed {}/{} sequence steps under Senior Safety Firewall",
+                    completed,
+                    parsed_steps.len()
+                ),
+            )
+        });
+
+        let result = JsonValue::obj([
+            ("total_steps", JsonValue::from(parsed_steps.len() as u64)),
+            ("completed_steps", JsonValue::from(completed as u64)),
+            ("all_ok", JsonValue::from(all_ok)),
+            (
+                "aborted_at",
+                aborted_at
+                    .map(|i| JsonValue::from(i as u64))
+                    .unwrap_or(JsonValue::Null),
+            ),
+            ("steps", JsonValue::Array(step_results)),
+        ]);
+
+        (
+            ToolCallOutcome {
+                ok: all_ok,
+                tool: "action_sequence".to_string(),
+                latency_us: 0,
+                result,
+                safety: Some(safety),
+                images: last_images,
+                error_message: first_error,
             },
             false,
             false,

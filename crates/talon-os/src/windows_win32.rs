@@ -360,6 +360,144 @@ impl WindowsWin32Driver {
             input_lock: Mutex::new(()),
         })
     }
+
+    fn clipboard_get_unlocked(&self) -> Result<Option<String>, TalonError> {
+        if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
+            return Err(TalonError::Io("Win32 OpenClipboard failed".to_string()));
+        }
+        let result = unsafe {
+            let h = GetClipboardData(CF_UNICODETEXT);
+            if h.is_null() {
+                Ok(None)
+            } else {
+                let ptr = GlobalLock(h) as *const u16;
+                if ptr.is_null() {
+                    Ok(None)
+                } else {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    let text = String::from_utf16_lossy(slice);
+                    GlobalUnlock(h);
+                    Ok(Some(text))
+                }
+            }
+        };
+        unsafe { CloseClipboard() };
+        result
+    }
+
+    fn clipboard_set_unlocked(&self, text: &str) -> Result<(), TalonError> {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+
+        if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
+            return Err(TalonError::Io("Win32 OpenClipboard failed".to_string()));
+        }
+        let res = unsafe {
+            EmptyClipboard();
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if h.is_null() {
+                Err(TalonError::Io("Win32 GlobalAlloc failed".to_string()))
+            } else {
+                let dst = GlobalLock(h) as *mut u16;
+                if dst.is_null() {
+                    GlobalFree(h);
+                    Err(TalonError::Io("Win32 GlobalLock failed".to_string()))
+                } else {
+                    ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                    GlobalUnlock(h);
+                    if SetClipboardData(CF_UNICODETEXT, h).is_null() {
+                        GlobalFree(h);
+                        Err(TalonError::Io("Win32 SetClipboardData failed".to_string()))
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        };
+        unsafe { CloseClipboard() };
+        res
+    }
+
+    /// Fast, 100%-lossless Unicode paste for long texts (> 48 chars), preserving the user's
+    /// previous clipboard text automatically.
+    fn try_paste_text_unlocked(&self, text: &str) -> Result<(), TalonError> {
+        let saved = self.clipboard_get_unlocked().ok().flatten();
+        self.clipboard_set_unlocked(text)?;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        // Send Ctrl+V
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                u: INPUT_UNION {
+                    ki: KEYBDINPUT {
+                        w_vk: 0x11, // VK_CONTROL
+                        w_scan: 0,
+                        dw_flags: 0,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                u: INPUT_UNION {
+                    ki: KEYBDINPUT {
+                        w_vk: 0x56, // 'V'
+                        w_scan: 0,
+                        dw_flags: 0,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                u: INPUT_UNION {
+                    ki: KEYBDINPUT {
+                        w_vk: 0x56,
+                        w_scan: 0,
+                        dw_flags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                u: INPUT_UNION {
+                    ki: KEYBDINPUT {
+                        w_vk: 0x11,
+                        w_scan: 0,
+                        dw_flags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            },
+        ];
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as UINT,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        // Give the target app time to read CF_UNICODETEXT before restoring the prior clipboard.
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        if let Some(prev) = saved {
+            let _ = self.clipboard_set_unlocked(&prev);
+        }
+        if sent as usize != inputs.len() {
+            return Err(TalonError::Io("Win32 SendInput Ctrl+V failed".to_string()));
+        }
+        Ok(())
+    }
 }
 
 impl DesktopDriver for WindowsWin32Driver {
@@ -581,6 +719,16 @@ impl DesktopDriver for WindowsWin32Driver {
             .lock()
             .map_err(|_| TalonError::Internal("Win32 input lock poisoned".to_string()))?;
         if text.is_empty() {
+            return Ok(());
+        }
+
+        // Smart hybrid typing: long strings (> 48 chars) paste instantaneously via UTF-16
+        // clipboard (saving & restoring the user's previous clipboard), while short strings
+        // type character-by-character naturally with lossless pacing.
+        const HYBRID_PASTE_THRESHOLD_CHARS: usize = 48;
+        if text.chars().count() > HYBRID_PASTE_THRESHOLD_CHARS
+            && self.try_paste_text_unlocked(text).is_ok()
+        {
             return Ok(());
         }
 
@@ -915,31 +1063,7 @@ impl DesktopDriver for WindowsWin32Driver {
             .input_lock
             .lock()
             .map_err(|_| TalonError::Internal("Win32 clipboard lock poisoned".to_string()))?;
-        if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
-            return Err(TalonError::Io("Win32 OpenClipboard failed".to_string()));
-        }
-        let result = unsafe {
-            let h = GetClipboardData(CF_UNICODETEXT);
-            if h.is_null() {
-                Ok(String::new())
-            } else {
-                let ptr = GlobalLock(h) as *const u16;
-                if ptr.is_null() {
-                    Ok(String::new())
-                } else {
-                    let mut len = 0usize;
-                    while *ptr.add(len) != 0 {
-                        len += 1;
-                    }
-                    let slice = std::slice::from_raw_parts(ptr, len);
-                    let text = String::from_utf16_lossy(slice);
-                    GlobalUnlock(h);
-                    Ok(text)
-                }
-            }
-        };
-        unsafe { CloseClipboard() };
-        result
+        Ok(self.clipboard_get_unlocked()?.unwrap_or_default())
     }
 
     fn clipboard_set(&self, text: &str) -> Result<(), TalonError> {
@@ -947,37 +1071,7 @@ impl DesktopDriver for WindowsWin32Driver {
             .input_lock
             .lock()
             .map_err(|_| TalonError::Internal("Win32 clipboard lock poisoned".to_string()))?;
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        wide.push(0);
-        let bytes = wide.len() * std::mem::size_of::<u16>();
-
-        if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
-            return Err(TalonError::Io("Win32 OpenClipboard failed".to_string()));
-        }
-        let res = unsafe {
-            EmptyClipboard();
-            let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if h.is_null() {
-                Err(TalonError::Io("Win32 GlobalAlloc failed".to_string()))
-            } else {
-                let dst = GlobalLock(h) as *mut u16;
-                if dst.is_null() {
-                    GlobalFree(h);
-                    Err(TalonError::Io("Win32 GlobalLock failed".to_string()))
-                } else {
-                    ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                    GlobalUnlock(h);
-                    if SetClipboardData(CF_UNICODETEXT, h).is_null() {
-                        GlobalFree(h);
-                        Err(TalonError::Io("Win32 SetClipboardData failed".to_string()))
-                    } else {
-                        Ok(())
-                    }
-                }
-            }
-        };
-        unsafe { CloseClipboard() };
-        res
+        self.clipboard_set_unlocked(text)
     }
 
     fn launch_app(&self, command: &str, args: &[String]) -> Result<u32, TalonError> {

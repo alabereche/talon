@@ -276,3 +276,75 @@ fn adversarial_fuzz_parsers_codecs_safety_and_mcp_zero_panics() {
         let _ = talon_voice::compile_voice_command(&s);
     }
 }
+
+#[test]
+fn action_sequence_batches_steps_preserves_images_and_enforces_safety() {
+    let engine = Arc::new(TalonEngine::new_virtual());
+
+    // 1. Multi-step sequence executes in a single call and returns final capture image.
+    let ok_seq = engine.call_tool(
+        "action_sequence",
+        &JsonValue::obj([(
+            "steps",
+            JsonValue::arr([
+                JsonValue::obj([
+                    ("tool", JsonValue::from("window_lock")),
+                    ("args", JsonValue::obj([("action", JsonValue::from("lock"))])),
+                ]),
+                JsonValue::obj([
+                    ("tool", JsonValue::from("mouse_move")),
+                    (
+                        "args",
+                        JsonValue::obj([
+                            ("x", JsonValue::from(320)),
+                            ("y", JsonValue::from(240)),
+                            ("instant", JsonValue::from(true)),
+                        ]),
+                    ),
+                ]),
+                JsonValue::obj([
+                    ("tool", JsonValue::from("screen_capture")),
+                    ("args", JsonValue::obj([("max_width", JsonValue::from(320))])),
+                ]),
+            ]),
+        )]),
+    );
+    assert!(ok_seq.ok, "expected valid action_sequence to succeed: {:?}", ok_seq.error_message);
+    assert_eq!(ok_seq.result.get_u64("completed_steps"), Some(3));
+    assert_eq!(ok_seq.result.get_bool("all_ok"), Some(true));
+    assert_eq!(ok_seq.images.len(), 1, "expected image block from final screen_capture step");
+
+    // 2. Safety Firewall block halts immediately and skips remaining steps.
+    let blocked_seq = engine.call_tool(
+        "action_sequence",
+        &JsonValue::obj([(
+            "steps",
+            JsonValue::arr([
+                JsonValue::obj([
+                    ("tool", JsonValue::from("shell_exec")),
+                    ("args", JsonValue::obj([("command", JsonValue::from("rm -rf /"))])),
+                ]),
+                JsonValue::obj([
+                    ("tool", JsonValue::from("window_list")),
+                    ("args", JsonValue::Object(Default::default())),
+                ]),
+            ]),
+        )]),
+    );
+    assert!(!blocked_seq.ok, "destructive step must block action_sequence");
+    assert_eq!(blocked_seq.result.get_u64("completed_steps"), Some(1));
+    assert_eq!(blocked_seq.result.get_u64("aborted_at"), Some(0));
+
+    // 3. Recursive nested action_sequence is rejected.
+    let nested = engine.call_tool(
+        "action_sequence",
+        &JsonValue::obj([(
+            "steps",
+            JsonValue::arr([JsonValue::obj([
+                ("tool", JsonValue::from("action_sequence")),
+                ("args", JsonValue::Object(Default::default())),
+            ])]),
+        )]),
+    );
+    assert!(!nested.ok, "nested action_sequence must be rejected");
+}
