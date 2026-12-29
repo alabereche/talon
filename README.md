@@ -15,7 +15,7 @@
   4. **Bilingual UI Semantic Guard (Arabic + English)**: Intercepts destructive buttons, financial actions, password/secret fields, and PEM private key pastes.
   5. **Cryptographic Confirmation Gate + SHA-256 Audit Ledger**: Single-use HMAC-SHA256 tokens (`safety_confirm`) and tamper-evident hash-chained JSONL logs (`talon audit verify`).
 - **Embedded Mission Control Studio**: Built-in HTTP/1.1 + WebSocket + MCP Streamable HTTP (`POST /mcp`) + SSE dashboard (`http://127.0.0.1:7788/`) with DNS-rebinding & loopback-only CORS protection.
-- **First-Class Windows x64 Support**: Direct Win32 FFI (`SendInput`, `BitBlt`, `GetDIBits`, `EnumWindows`, `KEYEVENTF_UNICODE` paced typing), UTF-8 nested `cmd.exe` shell execution, MSVC C11 vision acceleration, embedded multi-res `.ico`, and `PerMonitorV2` HiDPI manifest.
+- **First-Class Windows x64 Support**: Direct Win32 FFI (`SendInput`, `BitBlt`, `GetDIBits`, `EnumWindows`, native zero-dep COM `IUIAutomation` element & Desktop icon discovery, 1 ms `winmm` high-resolution timer for silky 144–180Hz pointer motion, smart hybrid UTF-16 typing), UTF-8 nested `cmd.exe` shell execution, MSVC C11 vision acceleration, embedded multi-res `.ico`, and `PerMonitorV2` HiDPI manifest.
 
 ---
 

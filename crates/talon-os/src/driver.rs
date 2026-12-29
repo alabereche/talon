@@ -246,18 +246,19 @@ impl DesktopController {
         let total = trajectory.len();
         let mut expected = start;
         let mut visited = Vec::with_capacity(total);
+        #[cfg(target_os = "windows")]
+        let _high_res_timer = if !cfg.instant && total > 1 {
+            Some(WindowsHighResTimer::acquire())
+        } else {
+            None
+        };
         let motion_start = std::time::Instant::now();
         let mut target_elapsed_us = 0u64;
 
         for (index, wp) in trajectory.iter().enumerate() {
             if wp.delay_us > 0 {
                 target_elapsed_us = target_elapsed_us.saturating_add(wp.delay_us);
-                let elapsed_us = motion_start.elapsed().as_micros() as u64;
-                if let Some(remaining_us) = target_elapsed_us.checked_sub(elapsed_us) {
-                    if remaining_us >= 500 {
-                        thread::sleep(Duration::from_micros(remaining_us));
-                    }
-                }
+                wait_until_elapsed_us(motion_start, target_elapsed_us);
             }
             let actual = self.driver.get_cursor_position()?;
             let next = clamp_pt(Point::new(wp.x, wp.y));
@@ -646,4 +647,54 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+/// RAII guard enabling Windows 1 ms multimedia timer resolution during curved pointer
+/// motion so 144Hz/180Hz/240Hz displays receive silky-smooth cursor updates instead of
+/// 15.6 ms (~64Hz) OS timer ticks.
+#[cfg(target_os = "windows")]
+struct WindowsHighResTimer {
+    active: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsHighResTimer {
+    fn acquire() -> Self {
+        let ok = unsafe { timeBeginPeriod(1) } == 0;
+        Self { active: ok }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsHighResTimer {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+/// Hybrid sleep + sub-millisecond spin-wait for jitter-free high-refresh pointer pacing.
+fn wait_until_elapsed_us(start: std::time::Instant, target_us: u64) {
+    loop {
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        if elapsed_us >= target_us {
+            break;
+        }
+        let remaining_us = target_us - elapsed_us;
+        if remaining_us > 2_000 {
+            thread::sleep(Duration::from_micros(remaining_us - 1_500));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
 }

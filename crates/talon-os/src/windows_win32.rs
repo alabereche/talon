@@ -170,6 +170,381 @@ extern "system" {
     fn GetClipboardData(u_format: UINT) -> HGLOBAL;
     fn SetClipboardData(u_format: UINT, h_mem: HGLOBAL) -> HGLOBAL;
     fn SetProcessDPIAware() -> BOOL;
+    fn FindWindowExW(
+        hwnd_parent: HWND,
+        hwnd_child_after: HWND,
+        lpsz_class: *const u16,
+        lpsz_window: *const u16,
+    ) -> HWND;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GUID {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const COINIT_MULTITHREADED: DWORD = 0x0;
+const CLSCTX_INPROC_SERVER: DWORD = 0x1;
+const S_OK: i32 = 0;
+const S_FALSE: i32 = 1;
+
+// CLSID_CUIAutomation: {FF48DBA4-60EF-4201-AA87-54103EEF594E}
+const CLSID_CUI_AUTOMATION: GUID = GUID {
+    data1: 0xFF48_DBA4,
+    data2: 0x60EF,
+    data3: 0x4201,
+    data4: [0xAA, 0x87, 0x54, 0x10, 0x3E, 0xEF, 0x59, 0x4E],
+};
+
+// IID_IUIAutomation: {30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}
+const IID_IUI_AUTOMATION: GUID = GUID {
+    data1: 0x30CB_E57D,
+    data2: 0xD9D0,
+    data3: 0x452A,
+    data4: [0xAB, 0x13, 0x7A, 0xC5, 0xAC, 0x48, 0x25, 0xEE],
+};
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: DWORD) -> i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const GUID,
+        p_unk_outer: *mut c_void,
+        dw_cls_context: DWORD,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32;
+}
+
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SysFreeString(bstr: *mut u16);
+    fn SysStringLen(bstr: *mut u16) -> UINT;
+}
+
+/// Minimal RAII wrapper around a raw COM interface pointer that invokes `IUnknown::Release`
+/// (vtable slot 2) automatically on drop.
+struct ComPtr(*mut c_void);
+
+impl ComPtr {
+    #[inline]
+    fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+
+    #[inline]
+    unsafe fn vtable(&self) -> *const *const c_void {
+        *(self.0 as *const *const *const c_void)
+    }
+}
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let vt = self.vtable();
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*vt.add(2));
+                let _ = release(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+struct ComScope {
+    should_uninit: bool,
+}
+
+impl ComScope {
+    fn enter() -> Self {
+        let hr = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
+        }
+    }
+}
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn uia_control_type_to_role(ctrl_type: i32, is_password: bool, name: &str) -> (UiRole, bool) {
+    let lower = name.to_ascii_lowercase();
+    if is_password || lower.contains("password") || lower.contains("كلمة المرور") {
+        return (UiRole::PasswordField, true);
+    }
+    let role = match ctrl_type {
+        50000 => UiRole::Button,       // UIA_ButtonControlTypeId
+        50002 => UiRole::Checkbox,     // UIA_CheckBoxControlTypeId
+        50003 => UiRole::Button,       // UIA_ComboBoxControlTypeId
+        50004 => UiRole::TextField,    // UIA_EditControlTypeId
+        50005 => UiRole::Link,         // UIA_HyperlinkControlTypeId
+        50007 => UiRole::ListItem,     // UIA_ListItemControlTypeId
+        50011 => UiRole::MenuItem,     // UIA_MenuItemControlTypeId
+        50015 => UiRole::Button,       // UIA_SliderControlTypeId
+        50019 => UiRole::Tab,          // UIA_TabItemControlTypeId
+        50020 => UiRole::Text,         // UIA_TextControlTypeId
+        50021 => UiRole::Toolbar,      // UIA_ToolBarControlTypeId
+        50032 => UiRole::Window,       // UIA_WindowControlTypeId
+        _ => UiRole::Panel,
+    };
+    (role, false)
+}
+
+fn is_interactive_uia_control(ctrl_type: i32) -> bool {
+    matches!(
+        ctrl_type,
+        50000 // Button
+            | 50002 // CheckBox
+            | 50003 // ComboBox
+            | 50004 // Edit
+            | 50005 // Hyperlink
+            | 50007 // ListItem (includes Desktop icons!)
+            | 50011 // MenuItem
+            | 50015 // Slider
+            | 50019 // TabItem
+    )
+}
+
+fn find_desktop_listview_hwnd(progman: HWND) -> HWND {
+    let defview_w: Vec<u16> = "SHELLDLL_DefView\0".encode_utf16().collect();
+    let worker_w: Vec<u16> = "WorkerW\0".encode_utf16().collect();
+    let listview_w: Vec<u16> = "SysListView32\0".encode_utf16().collect();
+    let prog_w: Vec<u16> = "Progman\0".encode_utf16().collect();
+
+    let base_prog = if progman.is_null() {
+        unsafe { FindWindowExW(ptr::null_mut(), ptr::null_mut(), prog_w.as_ptr(), ptr::null()) }
+    } else {
+        progman
+    };
+
+    let mut defview = if !base_prog.is_null() {
+        unsafe { FindWindowExW(base_prog, ptr::null_mut(), defview_w.as_ptr(), ptr::null()) }
+    } else {
+        ptr::null_mut()
+    };
+
+    if defview.is_null() {
+        let mut worker = ptr::null_mut();
+        loop {
+            worker =
+                unsafe { FindWindowExW(ptr::null_mut(), worker, worker_w.as_ptr(), ptr::null()) };
+            if worker.is_null() {
+                break;
+            }
+            let child =
+                unsafe { FindWindowExW(worker, ptr::null_mut(), defview_w.as_ptr(), ptr::null()) };
+            if !child.is_null() {
+                defview = child;
+                break;
+            }
+        }
+    }
+
+    if !defview.is_null() {
+        let lv = unsafe { FindWindowExW(defview, ptr::null_mut(), listview_w.as_ptr(), ptr::null()) };
+        if !lv.is_null() {
+            return lv;
+        }
+        return defview;
+    }
+    base_prog
+}
+
+/// Walks a window's real Windows UI Automation tree (zero external dependencies) with strict
+/// node, depth, and time budgets so Chrome/Edge/WinUI 3/Desktop icons are discovered with
+/// exact pixel bounding boxes in < 200 ms.
+fn uia_collect_window_children(hwnd: HWND, next_id: &mut u32) -> Vec<UiNode> {
+    const MAX_COLLECTED: usize = 200;
+    const MAX_VISITED: usize = 800;
+    const MAX_DEPTH: usize = 12;
+    const TIME_BUDGET_MS: u128 = 200;
+
+    if hwnd.is_null() {
+        return Vec::new();
+    }
+
+    let _com = ComScope::enter();
+    let mut uia_raw: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_CUI_AUTOMATION,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IUI_AUTOMATION,
+            &mut uia_raw,
+        )
+    };
+    if hr < 0 || uia_raw.is_null() {
+        return Vec::new();
+    }
+    let uia = ComPtr(uia_raw);
+
+    // IUIAutomation::ElementFromHandle (vtable slot 6)
+    let mut root_raw: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        let f: unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*uia.vtable().add(6));
+        f(uia.as_ptr(), hwnd, &mut root_raw)
+    };
+    if hr < 0 || root_raw.is_null() {
+        return Vec::new();
+    }
+    let root = ComPtr(root_raw);
+
+    // IUIAutomation::get_ControlViewWalker (vtable slot 14)
+    let mut walker_raw: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*uia.vtable().add(14));
+        f(uia.as_ptr(), &mut walker_raw)
+    };
+    if hr < 0 || walker_raw.is_null() {
+        return Vec::new();
+    }
+    let walker = ComPtr(walker_raw);
+
+    let first_child_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(*walker.vtable().add(4)) };
+    let next_sib_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(*walker.vtable().add(6)) };
+
+    let started = std::time::Instant::now();
+    let mut out = Vec::new();
+    let mut visited = 0usize;
+    let mut queue: std::collections::VecDeque<(ComPtr, usize)> = std::collections::VecDeque::new();
+    queue.push_back((root, 0));
+
+    while let Some((el, depth)) = queue.pop_front() {
+        if out.len() >= MAX_COLLECTED
+            || visited >= MAX_VISITED
+            || started.elapsed().as_millis() >= TIME_BUDGET_MS
+        {
+            break;
+        }
+        visited += 1;
+
+        if depth > 0 {
+            let mut offscreen: BOOL = 0;
+            let _ = unsafe {
+                let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> i32 =
+                    std::mem::transmute(*el.vtable().add(38));
+                f(el.as_ptr(), &mut offscreen)
+            };
+
+            // Only emit visible on-screen controls, but NEVER skip traversing children
+            // because wrapper panes in Chromium/Electron/WinUI 3 may report offscreen=1
+            // while holding visible interactive descendants.
+            if offscreen == 0 {
+                let mut rc = RECT::default();
+                let hr_rc = unsafe {
+                    let f: unsafe extern "system" fn(*mut c_void, *mut RECT) -> i32 =
+                        std::mem::transmute(*el.vtable().add(43));
+                    f(el.as_ptr(), &mut rc)
+                };
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                if hr_rc >= 0 && w >= 6 && h >= 6 {
+                    let mut ctrl_type: i32 = 0;
+                    let _ = unsafe {
+                        let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                            std::mem::transmute(*el.vtable().add(21));
+                        f(el.as_ptr(), &mut ctrl_type)
+                    };
+
+                    let mut bstr: *mut u16 = ptr::null_mut();
+                    let _ = unsafe {
+                        let f: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+                            std::mem::transmute(*el.vtable().add(23));
+                        f(el.as_ptr(), &mut bstr)
+                    };
+                    let name = if !bstr.is_null() {
+                        let len = unsafe { SysStringLen(bstr) } as usize;
+                        let s = if len > 0 {
+                            let slice = unsafe { std::slice::from_raw_parts(bstr, len) };
+                            String::from_utf16_lossy(slice)
+                        } else {
+                            String::new()
+                        };
+                        unsafe { SysFreeString(bstr) };
+                        s
+                    } else {
+                        String::new()
+                    };
+
+                    let interactive = is_interactive_uia_control(ctrl_type);
+                    if interactive || (!name.trim().is_empty() && w <= 1600 && h <= 400) {
+                        let mut enabled: BOOL = 1;
+                        let _ = unsafe {
+                            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> i32 =
+                                std::mem::transmute(*el.vtable().add(28));
+                            f(el.as_ptr(), &mut enabled)
+                        };
+                        let mut focused: BOOL = 0;
+                        let _ = unsafe {
+                            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> i32 =
+                                std::mem::transmute(*el.vtable().add(26));
+                            f(el.as_ptr(), &mut focused)
+                        };
+                        let mut is_pwd: BOOL = 0;
+                        let _ = unsafe {
+                            let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> i32 =
+                                std::mem::transmute(*el.vtable().add(35));
+                            f(el.as_ptr(), &mut is_pwd)
+                        };
+
+                        let (role, sensitive) =
+                            uia_control_type_to_role(ctrl_type, is_pwd != 0, &name);
+                        let cid = *next_id;
+                        *next_id = next_id.saturating_add(1);
+                        out.push(UiNode {
+                            som_id: cid,
+                            node_id: format!("uia-{}", cid),
+                            role,
+                            name: name.trim().to_string(),
+                            value: None,
+                            bounds: Rect::new(rc.left, rc.top, w, h),
+                            enabled: enabled != 0,
+                            focused: focused != 0,
+                            sensitive,
+                            children: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if depth < MAX_DEPTH {
+            let mut child_raw: *mut c_void = ptr::null_mut();
+            let hr_c = unsafe { first_child_fn(walker.as_ptr(), el.as_ptr(), &mut child_raw) };
+            if hr_c >= 0 && !child_raw.is_null() {
+                let mut cur = ComPtr(child_raw);
+                let mut siblings = 0usize;
+                while siblings < 120 && visited + queue.len() < MAX_VISITED {
+                    let mut next_raw: *mut c_void = ptr::null_mut();
+                    let hr_n = unsafe { next_sib_fn(walker.as_ptr(), cur.as_ptr(), &mut next_raw) };
+                    queue.push_back((cur, depth + 1));
+                    siblings += 1;
+                    if hr_n < 0 || next_raw.is_null() {
+                        break;
+                    }
+                    cur = ComPtr(next_raw);
+                }
+            }
+        }
+    }
+
+    out
 }
 
 #[link(name = "gdi32")]
@@ -995,32 +1370,60 @@ impl DesktopDriver for WindowsWin32Driver {
             None => self.active_window()?.into_iter().collect(),
         };
 
+        let (sw, sh) = self.screen_size().unwrap_or((1920, 1080));
+        let screen_area = (sw as i64) * (sh as i64);
         let mut next_id = 1u32;
         let mut roots = Vec::new();
+        let mut include_uncovered_desktop = false;
+        let mut active_rect_opt: Option<Rect> = None;
+
         for win in target_wins {
             let root_id = next_id;
             next_id = next_id.saturating_add(1);
-            let mut state = ChildEnum {
-                next_id,
-                children: Vec::new(),
-            };
-            unsafe {
-                EnumChildWindows(
-                    win.id as usize as HWND,
-                    child_cb,
-                    (&mut state as *mut ChildEnum) as LPARAM,
-                );
-            }
-            next_id = state.next_id;
 
-            // Vision fallback for owner-drawn / Chromium / Electron windows with no child HWNDs.
-            if state.children.is_empty() {
+            // 1. Prefer native Windows UI Automation (IUIAutomation) for exact element names
+            //    and pixel bounding boxes across Chrome/Edge/WinUI 3/Electron AND Desktop icons.
+            let is_desktop = win.app_class == "Progman" || win.app_class == "WorkerW";
+            let uia_hwnd = if is_desktop {
+                find_desktop_listview_hwnd(win.id as usize as HWND)
+            } else {
+                win.id as usize as HWND
+            };
+            let mut children = uia_collect_window_children(uia_hwnd, &mut next_id);
+
+            if window_id.is_none() && !is_desktop {
+                let win_area = (win.bounds.w as i64) * (win.bounds.h as i64);
+                if screen_area > 0 && win_area * 10 < screen_area * 9 {
+                    include_uncovered_desktop = true;
+                    active_rect_opt = Some(win.bounds);
+                }
+            }
+
+            // 2. Fallback to Win32 EnumChildWindows if UIA yielded no controls.
+            if children.is_empty() {
+                let mut state = ChildEnum {
+                    next_id,
+                    children: Vec::new(),
+                };
+                unsafe {
+                    EnumChildWindows(
+                        win.id as usize as HWND,
+                        child_cb,
+                        (&mut state as *mut ChildEnum) as LPARAM,
+                    );
+                }
+                next_id = state.next_id;
+                children = state.children;
+            }
+
+            // 3. Vision fallback for owner-drawn canvases with neither UIA nor child HWNDs.
+            if children.is_empty() {
                 if let Ok(frame) = self.capture_screen(Some(win.bounds)) {
                     if let Ok(boxes) = detect_ui_boxes(&frame, 48) {
                         for b in boxes {
                             let cid = next_id;
                             next_id = next_id.saturating_add(1);
-                            state.children.push(UiNode {
+                            children.push(UiNode {
                                 som_id: cid,
                                 node_id: format!("win32-vis-{}", cid),
                                 role: SomBox::kind_to_role(b.kind),
@@ -1052,8 +1455,39 @@ impl DesktopDriver for WindowsWin32Driver {
                 enabled: win.is_visible,
                 focused: win.is_active,
                 sensitive: false,
-                children: state.children,
+                children,
             });
+        }
+
+        // When the active window does not cover the full screen, also expose uncovered Desktop
+        // shortcut icons via UIA so queries like `find_template(query="GIMP")` resolve exact
+        // 0px-error coordinates without clicking neighboring icons.
+        if include_uncovered_desktop {
+            let lv = find_desktop_listview_hwnd(ptr::null_mut());
+            if !lv.is_null() {
+                let mut desktop_icons = uia_collect_window_children(lv, &mut next_id);
+                if let Some(ar) = active_rect_opt {
+                    desktop_icons.retain(|n| {
+                        let c = n.bounds.center();
+                        !ar.contains_point(c)
+                    });
+                }
+                if !desktop_icons.is_empty() {
+                    let desk_root_id = next_id;
+                    roots.push(UiNode {
+                        som_id: desk_root_id,
+                        node_id: "uia-desktop-icons".to_string(),
+                        role: UiRole::Window,
+                        name: "Desktop".to_string(),
+                        value: Some("SysListView32".to_string()),
+                        bounds: Rect::new(0, 0, sw as i32, sh as i32),
+                        enabled: true,
+                        focused: false,
+                        sensitive: false,
+                        children: desktop_icons,
+                    });
+                }
+            }
         }
         Ok(roots)
     }

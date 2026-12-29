@@ -212,17 +212,17 @@ pub fn plan_trajectory(from: Point, to: Point, cfg: &TrajectoryConfig) -> Vec<Tr
     let steps = cfg
         .steps
         .unwrap_or_else(|| {
-            // Distance-adaptive step count: 8 steps for short moves up to 28 for long sweeps,
-            // keeping Bezier curves silky-smooth without oversleeping on 15ms OS timer ticks.
-            let auto = (8.0 + dist.sqrt() * 0.85).round() as usize;
-            auto.clamp(8, 28)
+            // High-refresh-rate (144-180Hz) adaptive step count: 16 steps for short moves
+            // up to 44 for full 2K/4K sweeps (~4-6ms per frame when paired with 1ms OS timer).
+            let auto = (16.0 + dist.sqrt() * 1.15).round() as usize;
+            auto.clamp(16, 44)
         })
         .max(2);
 
     let total_duration_us = cfg.duration_us.unwrap_or_else(|| {
-        // Snappy Fitts's Law human timing: ~65ms base + logarithmic distance scaling (capped at 260ms).
-        let ms = 60.0 + 36.0 * (1.0 + dist / 45.0).ln();
-        (ms.clamp(65.0, 260.0) * 1000.0).round() as u64
+        // Snappy Fitts's Law human timing: ~85ms base + logarithmic distance scaling (capped at 260ms).
+        let ms = 75.0 + 38.0 * (1.0 + dist / 45.0).ln();
+        (ms.clamp(85.0, 260.0) * 1000.0).round() as u64
     });
 
     let seed = cfg.seed.unwrap_or_else(|| {

@@ -346,7 +346,7 @@ impl McpServer {
             (
                 "instructions",
                 JsonValue::from(
-                    "TALON Senior Engineer Computer-Use MCP Server: always start with desktop_inspect, engage window_lock (Focus-Lock) before mutating UI input, batch related click/type/hotkey/wait steps with action_sequence for fast single-round-trip human execution, call wait_screen_stable after transitions, use som_id targeting on mouse_click, honor Safety Firewall HMAC confirmation tokens via safety_confirm, and stop immediately if the Human Takeover Kill-Switch trips.",
+                    "TALON Senior Engineer Computer-Use MCP Server: always start with desktop_inspect or find_template(query=...) (backed by native OS Accessibility / Windows UI Automation) to target exact verified element coordinates rather than guessing from scaled screenshots, engage window_lock (Focus-Lock) before mutating UI input, batch local click/type/hotkey steps with action_sequence, wait for page loads with wait_screen_stable, proactively handle obvious benign UX friction (such as clicking Skip Ad / تخطي الإعلان on media or dismissing harmless 'Not now' / 'لا شكراً' popups without ever approving payments, installs, or destructive actions), honor Safety Firewall HMAC confirmation tokens via safety_confirm, and stop immediately if the Human Takeover Kill-Switch trips.",
                 ),
             ),
         ]))
@@ -467,10 +467,11 @@ impl McpServer {
              Mandatory Safe Computer-Use Protocol:\n\
              1. INSPECT FIRST: Call `desktop_inspect` (hybrid OS Accessibility Tree + C11 Set-of-Mark boxes) before any click or keystroke. Prefer targeting elements by `som_id` rather than brittle hardcoded coordinates.\n\
              2. LOCK FOCUS: Call `window_lock` (`action: \"lock\"`) on the intended target window before mutating actions so unexpected popups or focus-stealing notifications abort input instantaneously.\n\
-             3. WAIT FOR STABILITY: After launching apps, navigating pages, or clicking dialogs, call `wait_screen_stable` before issuing follow-up clicks so you never click a shifting button.\n\
-             4. RESPECT SENIOR SAFETY FIREWALL: Never bypass password redaction, irreversible deletion (`Delete Forever` / `حذف نهائي`), financial transfers (`Wire Transfer`), or shell safety rules. When the firewall returns `requires_confirmation: true` with an HMAC `confirmation_token`, pause and ask the human operator to approve via `safety_confirm` or the Live Control Center UI before retrying with that token.\n\
-             5. HONOR HUMAN TAKEOVER KILL-SWITCH: If the human nudges the mouse or speaks an emergency stop (`توقف` / `stop`), automation halts unconditionally; never attempt to continue until the operator explicitly resets `kill_switch`.\n\
-             6. VERIFY AUDIT INTEGRITY: Conclude critical workflows with `audit_verify` to confirm an unbroken SHA-256 hash chain.\n\
+             3. WAIT FOR STABILITY & BATCH LOCAL STEPS: After launching apps, navigating pages, or clicking dialogs, call `wait_screen_stable` before issuing follow-up clicks so you never click a shifting button. Use `action_sequence` to batch purely local sequences (click + type + Enter) into a single round-trip.\n\
+             4. INTUITIVE SAFE HUMAN UX: Proactively resolve obvious, non-dangerous friction during a workflow so the user enjoys a seamless experience — for example, click 'Skip' / 'Skip Ad' / 'تخطي' when an ad interrupts a requested video, or dismiss harmless 'Not now' / 'لا شكراً' / 'What's new' banners blocking the requested app. NEVER auto-approve payments, installs, account changes, or destructive prompts.\n\
+             5. RESPECT SENIOR SAFETY FIREWALL: Never bypass password redaction, irreversible deletion (`Delete Forever` / `حذف نهائي`), financial transfers (`Wire Transfer`), or shell safety rules. When the firewall returns `requires_confirmation: true` with an HMAC `confirmation_token`, pause and ask the human operator to approve via `safety_confirm` or the Live Control Center UI before retrying with that token.\n\
+             6. HONOR HUMAN TAKEOVER KILL-SWITCH: If the human nudges the mouse or speaks an emergency stop (`توقف` / `stop`), automation halts unconditionally; never attempt to continue until the operator explicitly resets `kill_switch`.\n\
+             7. VERIFY AUDIT INTEGRITY: Conclude critical workflows with `audit_verify` to confirm an unbroken SHA-256 hash chain.\n\
              \n\
              Assigned Task: {task}"
         );
