@@ -1450,6 +1450,8 @@ impl TalonEngine {
             "kill_switch" => self.exec_kill_switch(&norm_args),
             "audit_verify" => self.exec_audit_verify(&norm_args),
             "action_sequence" => self.exec_action_sequence(&norm_args),
+            "click_element" => self.exec_click_element(&norm_args),
+            "wait_for_element" => self.exec_wait_for_element(&norm_args),
             _ => (
                 err_outcome(tool, format!("unhandled tool '{}'", tool)),
                 false,
@@ -1842,21 +1844,10 @@ impl TalonEngine {
         }
 
         if let Some(q) = query {
-            let snap = match self.controller.hybrid_inspect(false, None) {
-                Ok(s) => s,
+            let matched = match self.find_ui_node_by_query(q) {
+                Ok(found) => found,
                 Err(e) => return (err_outcome("find_template", e.to_string()), false, false),
             };
-            let norm_q = normalize_bilingual_text(q);
-            let matched = snap
-                .flattened_nodes()
-                .into_iter()
-                .filter(|n| !matches!(n.role, UiRole::Window | UiRole::Panel | UiRole::Dialog))
-                .find(|n| {
-                    let nn = normalize_bilingual_text(&n.name);
-                    let idn = n.node_id.to_ascii_lowercase();
-                    (!norm_q.is_empty() && nn.contains(&norm_q))
-                        || idn.contains(&q.trim().to_ascii_lowercase())
-                });
 
             let result = match matched {
                 Some(n) => {
@@ -2079,6 +2070,12 @@ impl TalonEngine {
         if !verdict.allowed {
             return (blocked_outcome("mouse_click", verdict), false, false);
         }
+
+        let highlight_box = target_node
+            .as_ref()
+            .map(|n| n.bounds)
+            .unwrap_or_else(|| Rect::new(target_pt.x - 14, target_pt.y - 14, 28, 28));
+        self.controller.driver().highlight_rect(highlight_box, 360);
 
         let cfg = build_trajectory_cfg(instant, None, None);
         let step_guard = self.make_motion_guard();
@@ -3466,7 +3463,7 @@ impl TalonEngine {
                 break;
             }
 
-            if *delay_ms > 0 && idx + 1 < parsed_steps.len() {
+            if *delay_ms > 0 {
                 thread::sleep(Duration::from_millis(*delay_ms));
             }
         }
@@ -3505,6 +3502,339 @@ impl TalonEngine {
                 safety: Some(safety),
                 images: last_images,
                 error_message: first_error,
+            },
+            false,
+            false,
+        )
+    }
+
+    /// Fast pure-accessibility UI element lookup (no screenshot capture or vision detection),
+    /// prioritizing exact bilingual matches over substring matches so e.g. `"Red"` never
+    /// mistakenly resolves to `"Redo"`.
+    fn find_ui_node_by_query(&self, query: &str) -> Result<Option<UiNode>, TalonError> {
+        let roots = self.controller.driver().ui_tree(None)?;
+        let norm_q = normalize_bilingual_text(query);
+        let lower_q = query.trim().to_ascii_lowercase();
+        if norm_q.is_empty() && lower_q.is_empty() {
+            return Ok(None);
+        }
+
+        let mut exact_match: Option<UiNode> = None;
+        let mut partial_match: Option<UiNode> = None;
+
+        for root in &roots {
+            for node in root.flatten() {
+                if matches!(node.role, UiRole::Window | UiRole::Panel | UiRole::Dialog) {
+                    continue;
+                }
+                let nn = normalize_bilingual_text(&node.name);
+                let idn = node.node_id.to_ascii_lowercase();
+                if (!norm_q.is_empty() && nn == norm_q) || idn == lower_q {
+                    exact_match = Some(node.clone());
+                    break;
+                }
+                if partial_match.is_none()
+                    && ((!norm_q.is_empty() && nn.contains(&norm_q))
+                        || (!lower_q.is_empty() && idn.contains(&lower_q)))
+                {
+                    partial_match = Some(node.clone());
+                }
+            }
+            if exact_match.is_some() {
+                break;
+            }
+        }
+
+        Ok(exact_match.or(partial_match))
+    }
+
+    fn click_resolved_ui_node(
+        &self,
+        tool_name: &str,
+        node: &UiNode,
+        button: MouseButton,
+        double_click: bool,
+        instant: bool,
+        confirmation_token: Option<&str>,
+    ) -> (ToolCallOutcome, bool, bool) {
+        let active_window = self.controller.driver().active_window().ok().flatten();
+        let action_kind = if double_click {
+            UiActionKind::DoubleClick
+        } else if button == MouseButton::Right {
+            UiActionKind::RightClick
+        } else {
+            UiActionKind::Click
+        };
+
+        let mut req = UiActionRequest::new(action_kind).with_target(node.clone());
+        if let Some(ref win) = active_window {
+            req = req.with_window(win.clone());
+        }
+
+        let actual_cursor = self.controller.driver().get_cursor_position().ok();
+        let verdict = self
+            .firewall
+            .check_ui_action(&req, actual_cursor, confirmation_token);
+        if !verdict.allowed {
+            return (blocked_outcome(tool_name, verdict), false, false);
+        }
+
+        let target_pt = node.bounds.center();
+        self.controller.driver().highlight_rect(node.bounds, 400);
+
+        let cfg = build_trajectory_cfg(instant, None, None);
+        let step_guard = self.make_motion_guard();
+        let click_res = if double_click {
+            self.controller
+                .double_click_at(target_pt, button, cfg, step_guard)
+        } else {
+            self.controller
+                .click_at(target_pt, button, cfg, step_guard)
+        };
+
+        match click_res {
+            Ok(()) => {
+                if let Ok(pos) = self.controller.driver().get_cursor_position() {
+                    self.firewall.record_agent_cursor(pos, now_unix_ms());
+                }
+                let result = JsonValue::obj([
+                    ("found", JsonValue::from(true)),
+                    ("clicked", JsonValue::from(true)),
+                    ("x", JsonValue::from(target_pt.x)),
+                    ("y", JsonValue::from(target_pt.y)),
+                    ("som_id", JsonValue::from(node.som_id)),
+                    ("node_id", JsonValue::from(node.node_id.as_str())),
+                    ("name", JsonValue::from(node.name.as_str())),
+                    ("role", node.role.to_json()),
+                    ("bounds", node.bounds.to_json()),
+                    ("button", button.to_json()),
+                    ("double_click", JsonValue::from(double_click)),
+                ]);
+                (
+                    ToolCallOutcome {
+                        ok: true,
+                        tool: tool_name.to_string(),
+                        latency_us: 0,
+                        result,
+                        safety: Some(verdict),
+                        images: Vec::new(),
+                        error_message: None,
+                    },
+                    true,
+                    false,
+                )
+            }
+            Err(TalonError::SafetyBlocked { rule_id, reason }) => {
+                let v = SafetyVerdict::block(rule_id, reason, Vec::new());
+                (blocked_outcome(tool_name, v), false, false)
+            }
+            Err(e) => (err_outcome(tool_name, e.to_string()), false, false),
+        }
+    }
+
+    fn exec_click_element(&self, args: &JsonValue) -> (ToolCallOutcome, bool, bool) {
+        let query = match req_str_arg(args, "query") {
+            Ok(q) if !q.trim().is_empty() => q,
+            Ok(_) => {
+                return (
+                    err_outcome("click_element", "parameter 'query' must not be empty".into()),
+                    false,
+                    false,
+                )
+            }
+            Err(e) => return (err_outcome("click_element", e.to_string()), false, false),
+        };
+        let button = match opt_str_arg(args, "button") {
+            Ok(Some(s)) => match MouseButton::from_str_name(s) {
+                Ok(b) => b,
+                Err(e) => return (err_outcome("click_element", e.to_string()), false, false),
+            },
+            Ok(None) => MouseButton::Left,
+            Err(e) => return (err_outcome("click_element", e.to_string()), false, false),
+        };
+        let double_click = match opt_bool_arg(args, "double_click") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return (err_outcome("click_element", e.to_string()), false, false),
+        };
+        let instant = match opt_bool_arg(args, "instant") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return (err_outcome("click_element", e.to_string()), false, false),
+        };
+        let confirmation_token = match opt_str_arg(args, "confirmation_token") {
+            Ok(v) => v,
+            Err(e) => return (err_outcome("click_element", e.to_string()), false, false),
+        };
+
+        let matched = match self.find_ui_node_by_query(query) {
+            Ok(Some(n)) => n,
+            Ok(None) => {
+                return (
+                    err_outcome(
+                        "click_element",
+                        format!("UI element matching '{}' not found in accessibility tree", query),
+                    ),
+                    false,
+                    false,
+                )
+            }
+            Err(e) => return (err_outcome("click_element", e.to_string()), false, false),
+        };
+
+        self.click_resolved_ui_node(
+            "click_element",
+            &matched,
+            button,
+            double_click,
+            instant,
+            confirmation_token,
+        )
+    }
+
+    fn exec_wait_for_element(&self, args: &JsonValue) -> (ToolCallOutcome, bool, bool) {
+        let query = match req_str_arg(args, "query") {
+            Ok(q) if !q.trim().is_empty() => q,
+            Ok(_) => {
+                return (
+                    err_outcome(
+                        "wait_for_element",
+                        "parameter 'query' must not be empty".into(),
+                    ),
+                    false,
+                    false,
+                )
+            }
+            Err(e) => return (err_outcome("wait_for_element", e.to_string()), false, false),
+        };
+        let timeout_ms = match opt_u64_arg(args, "timeout_ms") {
+            Ok(v) => v.unwrap_or(5_000).clamp(50, 30_000),
+            Err(e) => return (err_outcome("wait_for_element", e.to_string()), false, false),
+        };
+        let poll_ms = match opt_u64_arg(args, "poll_ms") {
+            Ok(v) => v.unwrap_or(120).clamp(30, 1_000),
+            Err(e) => return (err_outcome("wait_for_element", e.to_string()), false, false),
+        };
+        let click_when_found = match opt_bool_arg(args, "click_when_found") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return (err_outcome("wait_for_element", e.to_string()), false, false),
+        };
+        let button = match opt_str_arg(args, "button") {
+            Ok(Some(s)) => match MouseButton::from_str_name(s) {
+                Ok(b) => b,
+                Err(e) => return (err_outcome("wait_for_element", e.to_string()), false, false),
+            },
+            Ok(None) => MouseButton::Left,
+            Err(e) => return (err_outcome("wait_for_element", e.to_string()), false, false),
+        };
+        let double_click = match opt_bool_arg(args, "double_click") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return (err_outcome("wait_for_element", e.to_string()), false, false),
+        };
+        let instant = match opt_bool_arg(args, "instant") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return (err_outcome("wait_for_element", e.to_string()), false, false),
+        };
+        let confirmation_token = match opt_str_arg(args, "confirmation_token") {
+            Ok(v) => v,
+            Err(e) => return (err_outcome("wait_for_element", e.to_string()), false, false),
+        };
+
+        let started = Instant::now();
+        let deadline = Duration::from_millis(timeout_ms);
+        let mut polls = 0u64;
+
+        let found_node = loop {
+            if self.firewall.is_kill_switch_tripped() {
+                let v = SafetyVerdict::block(
+                    "KILL-SWITCH-TRIPPED",
+                    "wait_for_element aborted because Human Takeover Kill-Switch is tripped",
+                    Vec::new(),
+                );
+                return (blocked_outcome("wait_for_element", v), false, false);
+            }
+            polls += 1;
+            match self.find_ui_node_by_query(query) {
+                Ok(Some(node)) => break Some(node),
+                Ok(None) => {}
+                Err(e) => return (err_outcome("wait_for_element", e.to_string()), false, false),
+            }
+            if started.elapsed() >= deadline {
+                break None;
+            }
+            let remaining = deadline.saturating_sub(started.elapsed());
+            thread::sleep(Duration::from_millis(poll_ms).min(remaining));
+        };
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let Some(node) = found_node else {
+            return (
+                ToolCallOutcome {
+                    ok: false,
+                    tool: "wait_for_element".to_string(),
+                    latency_us: 0,
+                    result: JsonValue::obj([
+                        ("found", JsonValue::from(false)),
+                        ("clicked", JsonValue::from(false)),
+                        ("query", JsonValue::from(query)),
+                        ("polls", JsonValue::from(polls)),
+                        ("elapsed_ms", JsonValue::from(elapsed_ms)),
+                    ]),
+                    safety: Some(SafetyVerdict::allow(
+                        "WAIT-ELEMENT-TIMEOUT",
+                        format!("element '{}' did not appear within {} ms", query, timeout_ms),
+                    )),
+                    images: Vec::new(),
+                    error_message: Some(format!(
+                        "timeout waiting for UI element '{}' after {} ms",
+                        query, elapsed_ms
+                    )),
+                },
+                false,
+                false,
+            );
+        };
+
+        if click_when_found {
+            let (mut out, mutated, redact) = self.click_resolved_ui_node(
+                "wait_for_element",
+                &node,
+                button,
+                double_click,
+                instant,
+                confirmation_token,
+            );
+            if let JsonValue::Object(ref mut map) = out.result {
+                map.insert("polls".to_string(), JsonValue::from(polls));
+                map.insert("elapsed_ms".to_string(), JsonValue::from(elapsed_ms));
+            }
+            return (out, mutated, redact);
+        }
+
+        self.controller.driver().highlight_rect(node.bounds, 400);
+        let center = node.bounds.center();
+        (
+            ToolCallOutcome {
+                ok: true,
+                tool: "wait_for_element".to_string(),
+                latency_us: 0,
+                result: JsonValue::obj([
+                    ("found", JsonValue::from(true)),
+                    ("clicked", JsonValue::from(false)),
+                    ("som_id", JsonValue::from(node.som_id)),
+                    ("node_id", JsonValue::from(node.node_id.as_str())),
+                    ("name", JsonValue::from(node.name.as_str())),
+                    ("role", node.role.to_json()),
+                    ("bounds", node.bounds.to_json()),
+                    ("x", JsonValue::from(center.x)),
+                    ("y", JsonValue::from(center.y)),
+                    ("polls", JsonValue::from(polls)),
+                    ("elapsed_ms", JsonValue::from(elapsed_ms)),
+                ]),
+                safety: Some(SafetyVerdict::allow(
+                    "WAIT-ELEMENT",
+                    format!("element '{}' appeared in {} ms", node.name, elapsed_ms),
+                )),
+                images: Vec::new(),
+                error_message: None,
             },
             false,
             false,

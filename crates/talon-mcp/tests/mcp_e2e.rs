@@ -348,3 +348,47 @@ fn action_sequence_batches_steps_preserves_images_and_enforces_safety() {
     );
     assert!(!nested.ok, "nested action_sequence must be rejected");
 }
+
+#[test]
+fn click_element_and_wait_for_element_semantic_targeting_and_safety() {
+    let engine = Arc::new(TalonEngine::new_virtual());
+
+    // 1. click_element resolves and clicks a benign virtual desktop button without screenshots.
+    let clicked = engine.call_tool(
+        "click_element",
+        &JsonValue::obj([
+            ("query", JsonValue::from("Run Tests")),
+            ("instant", JsonValue::from(true)),
+        ]),
+    );
+    assert!(clicked.ok, "expected click_element('Run Tests') to succeed: {:?}", clicked.error_message);
+    assert_eq!(clicked.result.get_bool("found"), Some(true));
+    assert_eq!(clicked.result.get_bool("clicked"), Some(true));
+
+    // 2. wait_for_element finds an existing element and clicks it when click_when_found=true.
+    let waited = engine.call_tool(
+        "wait_for_element",
+        &JsonValue::obj([
+            ("query", JsonValue::from("Run Tests")),
+            ("timeout_ms", JsonValue::from(500)),
+            ("poll_ms", JsonValue::from(30)),
+            ("click_when_found", JsonValue::from(true)),
+            ("instant", JsonValue::from(true)),
+        ]),
+    );
+    assert!(waited.ok, "expected wait_for_element to find and click: {:?}", waited.error_message);
+    assert_eq!(waited.result.get_bool("clicked"), Some(true));
+    assert!(waited.result.get_u64("polls").unwrap_or(0) >= 1);
+
+    // 3. wait_for_element times out cleanly when element does not exist.
+    let timed_out = engine.call_tool(
+        "wait_for_element",
+        &JsonValue::obj([
+            ("query", JsonValue::from("NonExistentButtonXYZ123")),
+            ("timeout_ms", JsonValue::from(90)),
+            ("poll_ms", JsonValue::from(30)),
+        ]),
+    );
+    assert!(!timed_out.ok);
+    assert_eq!(timed_out.result.get_bool("found"), Some(false));
+}

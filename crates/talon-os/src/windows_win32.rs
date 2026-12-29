@@ -176,6 +176,29 @@ extern "system" {
         lpsz_class: *const u16,
         lpsz_window: *const u16,
     ) -> HWND;
+    fn CreateWindowExW(
+        dw_ex_style: DWORD,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+        dw_style: DWORD,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        hwnd_parent: HWND,
+        h_menu: *mut c_void,
+        h_instance: *mut c_void,
+        lp_param: *mut c_void,
+    ) -> HWND;
+    fn DestroyWindow(hwnd: HWND) -> BOOL;
+    fn SetLayeredWindowAttributes(
+        hwnd: HWND,
+        cr_key: DWORD,
+        b_alpha: u8,
+        dw_flags: DWORD,
+    ) -> BOOL;
+    fn FillRect(hdc: HDC, lprc: *const RECT, hbr: *mut c_void) -> i32;
+    fn UpdateWindow(hwnd: HWND) -> BOOL;
 }
 
 #[repr(C)]
@@ -574,6 +597,7 @@ extern "system" {
         lpbmi: *mut BITMAPINFO,
         usage: UINT,
     ) -> i32;
+    fn CreateSolidBrush(color: DWORD) -> *mut c_void;
 }
 
 #[link(name = "kernel32")]
@@ -1522,5 +1546,104 @@ impl DesktopDriver for WindowsWin32Driver {
             .spawn()
             .map_err(|e| TalonError::Io(format!("failed to launch '{}': {}", command, e)))?;
         Ok(child.id())
+    }
+
+    fn highlight_rect(&self, rect: Rect, duration_ms: u64) {
+        if rect.w < 4 || rect.h < 4 || duration_ms == 0 {
+            return;
+        }
+        let dur = duration_ms.clamp(80, 1500);
+        // Expand slightly so the glowing border frames the element cleanly without covering text.
+        let pad = 3i32;
+        let x = rect.x.saturating_sub(pad);
+        let y = rect.y.saturating_sub(pad);
+        let w = rect.w.saturating_add(pad * 2);
+        let h = rect.h.saturating_add(pad * 2);
+
+        std::thread::spawn(move || {
+            const WS_POPUP: DWORD = 0x8000_0000;
+            const WS_EX_TOPMOST: DWORD = 0x0000_0008;
+            const WS_EX_TRANSPARENT: DWORD = 0x0000_0020;
+            const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
+            const WS_EX_LAYERED: DWORD = 0x0008_0000;
+            const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
+            const SW_SHOWNOACTIVATE: i32 = 4;
+            const LWA_COLORKEY: DWORD = 0x0000_0001;
+            const LWA_ALPHA: DWORD = 0x0000_0002;
+            // Color-key pure magenta (0x00FF00FF in BGR) as 100% transparent interior;
+            // border is vivid electric cyan (RGB 0, 229, 255 -> BGR 0x00FFE500).
+            const COLORKEY_BG: DWORD = 0x00FF_00FF;
+            const BORDER_CYAN: DWORD = 0x00FF_E500;
+
+            let static_cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let title_w: Vec<u16> = "\0".encode_utf16().collect();
+
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_LAYERED
+                        | WS_EX_NOACTIVATE,
+                    static_cls.as_ptr(),
+                    title_w.as_ptr(),
+                    WS_POPUP,
+                    x,
+                    y,
+                    w,
+                    h,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if hwnd.is_null() {
+                return;
+            }
+
+            unsafe {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORKEY_BG, 230, LWA_COLORKEY | LWA_ALPHA);
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = UpdateWindow(hwnd);
+
+                let hdc = GetDC(hwnd);
+                if !hdc.is_null() {
+                    let bg_brush = CreateSolidBrush(COLORKEY_BG);
+                    let border_brush = CreateSolidBrush(BORDER_CYAN);
+                    if !bg_brush.is_null() && !border_brush.is_null() {
+                        let full = RECT {
+                            left: 0,
+                            top: 0,
+                            right: w,
+                            bottom: h,
+                        };
+                        let _ = FillRect(hdc, &full, bg_brush);
+
+                        let t = 3i32; // crisp 3px glowing border
+                        let top = RECT { left: 0, top: 0, right: w, bottom: t };
+                        let bottom = RECT { left: 0, top: (h - t).max(0), right: w, bottom: h };
+                        let left = RECT { left: 0, top: 0, right: t, bottom: h };
+                        let right = RECT { left: (w - t).max(0), top: 0, right: w, bottom: h };
+                        let _ = FillRect(hdc, &top, border_brush);
+                        let _ = FillRect(hdc, &bottom, border_brush);
+                        let _ = FillRect(hdc, &left, border_brush);
+                        let _ = FillRect(hdc, &right, border_brush);
+                    }
+                    if !bg_brush.is_null() {
+                        let _ = DeleteObject(bg_brush);
+                    }
+                    if !border_brush.is_null() {
+                        let _ = DeleteObject(border_brush);
+                    }
+                    let _ = ReleaseDC(hwnd, hdc);
+                }
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(dur));
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        });
     }
 }

@@ -78,6 +78,11 @@ pub trait DesktopDriver: Send + Sync {
 
     /// Launches an application process and returns its OS process ID (PID).
     fn launch_app(&self, command: &str, args: &[String]) -> Result<u32, TalonError>;
+
+    /// Briefly displays a non-intrusive visual highlight overlay around `rect`
+    /// (click-through, never steals focus) to show the user which UI target is
+    /// being interacted with. No-op on headless/virtual backends.
+    fn highlight_rect(&self, _rect: Rect, _duration_ms: u64) {}
 }
 
 /// Telemetry emitted at each waypoint during [`DesktopController::move_mouse_human`].

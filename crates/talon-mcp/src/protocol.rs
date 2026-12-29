@@ -346,7 +346,7 @@ impl McpServer {
             (
                 "instructions",
                 JsonValue::from(
-                    "TALON Senior Engineer Computer-Use MCP Server: always start with desktop_inspect or find_template(query=...) (backed by native OS Accessibility / Windows UI Automation) to target exact verified element coordinates rather than guessing from scaled screenshots, engage window_lock (Focus-Lock) before mutating UI input, batch local click/type/hotkey steps with action_sequence, wait for page loads with wait_screen_stable, proactively handle obvious benign UX friction (such as clicking Skip Ad / تخطي الإعلان on media or dismissing harmless 'Not now' / 'لا شكراً' popups without ever approving payments, installs, or destructive actions), honor Safety Firewall HMAC confirmation tokens via safety_confirm, and stop immediately if the Human Takeover Kill-Switch trips.",
+                    "TALON Senior Engineer Computer-Use MCP Server: prefer click_element(query) and wait_for_element(query, click_when_found=true) (backed by fast zero-screenshot native Windows UI Automation + visual target overlay) over screenshot-coordinate guessing, engage window_lock (Focus-Lock) before mutating UI input, batch local steps with action_sequence, proactively handle obvious benign UX friction (such as wait_for_element(query='تخطي'/'Skip', click_when_found=true) on ads or dismissing harmless 'Not now'/'لا شكراً' popups without ever approving payments, installs, or destructive actions), honor Safety Firewall HMAC confirmation tokens via safety_confirm, and stop immediately if the Human Takeover Kill-Switch trips.",
                 ),
             ),
         ]))

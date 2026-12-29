@@ -27,6 +27,8 @@ pub const ALL_TOOL_NAMES: &[&str] = &[
     "kill_switch",
     "audit_verify",
     "action_sequence",
+    "click_element",
+    "wait_for_element",
 ];
 
 /// Binary image payload returned alongside text in MCP `tools/call` responses.
@@ -609,6 +611,41 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
                     ),
                 ],
                 &["steps"],
+            ),
+            false,
+            true,
+        ),
+        tool_def(
+            "click_element",
+            "Locate a UI element or Desktop icon by bilingual Arabic/English label via fast native OS Accessibility / Windows UI Automation (no screenshot required), flash a non-intrusive visual target highlight overlay, and click or double-click its exact center with full Senior Safety Firewall enforcement.",
+            schema_obj(
+                [
+                    ("query", prop_str("Bilingual Arabic or English UI element label or node_id (e.g. 'GIMP 3.2.4', 'تخطي', 'Skip', 'Maximize', 'Don’t save'). Exact matches are prioritized over substring matches.")),
+                    ("button", prop_enum("Mouse button to click (default: left).", &["left", "right", "middle"])),
+                    ("double_click", prop_bool("Perform a double-click instead of a single click (default: false).")),
+                    ("instant", prop_bool("Skip smooth human Bezier approach motion (default: false).")),
+                    ("confirmation_token", prop_str("Optional approved single-use HMAC confirmation token for gated UI elements.")),
+                ],
+                &["query"],
+            ),
+            false,
+            true,
+        ),
+        tool_def(
+            "wait_for_element",
+            "Poll native OS Accessibility / Windows UI Automation locally until a matching bilingual Arabic/English UI element appears (or timeout expires), eliminating blind sleeps and extra screenshot round-trips. Optionally clicks the element immediately upon appearance (ideal for 'Skip Ad' / 'تخطي' or slow-loading pages).",
+            schema_obj(
+                [
+                    ("query", prop_str("Bilingual Arabic or English element label or node_id to wait for.")),
+                    ("timeout_ms", prop_int_min("Maximum total time to wait in milliseconds (default: 5000, max: 30000).", 50)),
+                    ("poll_ms", prop_int_min("Polling interval in milliseconds (default: 120, min: 30).", 30)),
+                    ("click_when_found", prop_bool("Immediately click the element once it appears (default: false).")),
+                    ("double_click", prop_bool("Double-click when `click_when_found` is true (default: false).")),
+                    ("button", prop_enum("Mouse button when `click_when_found` is true (default: left).", &["left", "right", "middle"])),
+                    ("instant", prop_bool("Skip smooth Bezier motion when `click_when_found` is true (default: false).")),
+                    ("confirmation_token", prop_str("Optional approved HMAC confirmation token when `click_when_found` is true.")),
+                ],
+                &["query"],
             ),
             false,
             true,
