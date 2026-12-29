@@ -1,0 +1,9 @@
+[package]
+name = "talon-voice"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["TALON Engineering"]
+description = "Pure-Rust Audio DSP, Voice Activity Detection, Spectral Subtraction Denoising, Local STT Adapter, and Bilingual Arabic/English Voice-to-MCP Command Compiler for TALON"
+
+[dependencies]

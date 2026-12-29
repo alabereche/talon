@@ -1,0 +1,9 @@
+[package]
+name = "talon-os"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform OS desktop automation driver (Linux X11 FFI, Windows Win32, macOS CoreGraphics/AX) and deterministic Virtual Desktop simulator for TALON."
+
+[dependencies]
+talon-core = { path = "../talon-core" }

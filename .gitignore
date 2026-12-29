@@ -1,0 +1,39 @@
+# Rust & Cargo build artifacts
+/target/
+**/*.rs.bk
+
+# Packaged Windows / release distributions (contain local paths & binaries)
+/dist/
+*.exe
+*.exe.old
+*.dll
+*.pdb
+*.zip
+
+# Native C11 build objects & static libraries
+native/**/*.o
+native/**/*.obj
+native/**/*.a
+native/**/*.lib
+native/**/*.so
+native/**/*.dylib
+native/**/test_vision
+native/**/test_x11_live
+*.res
+
+# Runtime audit logs, backups & local secrets
+*.jsonl
+*.log
+*.bak
+*.bak-*
+.env
+.env.*
+*.pem
+*.key
+
+# OS & Editor metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

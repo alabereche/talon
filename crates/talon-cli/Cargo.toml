@@ -1,0 +1,18 @@
+[package]
+name = "talon-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TALON Universal Computer-Use MCP Server, Mission Control Studio, Demo, Audit Verifier, and Benchmark CLI"
+
+[[bin]]
+name = "talon"
+path = "src/main.rs"
+
+[dependencies]
+talon-core = { path = "../talon-core" }
+talon-os = { path = "../talon-os" }
+talon-safety = { path = "../talon-safety" }
+talon-voice = { path = "../talon-voice" }
+talon-mcp = { path = "../talon-mcp" }
+talon-server = { path = "../talon-server" }

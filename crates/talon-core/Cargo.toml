@@ -1,0 +1,8 @@
+[package]
+name = "talon-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency core data model, RFC 8259 JSON, cryptography, human trajectory planner, tamper-evident audit ledger, and native C11 vision FFI for TALON."
+
+[dependencies]

@@ -1,0 +1,278 @@
+//! End-to-end MCP JSON-RPC 2.0 Protocol, Stdio Transport (NDJSON + Content-Length),
+//! Virtual Desktop Automation, Bilingual Voice, and Senior Safety Firewall tests.
+
+use std::io::Cursor;
+use std::sync::Arc;
+
+use talon_core::{parse_json, JsonValue};
+use talon_mcp::engine::TalonEngine;
+use talon_mcp::protocol::McpServer;
+use talon_mcp::stdio::{serve_io, write_frame, StdioFraming};
+use talon_mcp::tools::ALL_TOOL_NAMES;
+
+#[test]
+fn mcp_stdio_ndjson_and_content_length_full_lifecycle() {
+    let engine = Arc::new(TalonEngine::new_virtual());
+    let server = McpServer::new(Arc::clone(&engine));
+
+    // Build a mixed stream: NDJSON initialize + notification + tools/list + Content-Length resources/list + prompts/get
+    let mut input = Vec::new();
+    write_frame(
+        &mut input,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"antigravity","version":"1.0"}}}"#,
+        StdioFraming::NewlineDelimited,
+    )
+    .unwrap();
+    write_frame(
+        &mut input,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+        StdioFraming::NewlineDelimited,
+    )
+    .unwrap();
+    write_frame(
+        &mut input,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        StdioFraming::NewlineDelimited,
+    )
+    .unwrap();
+    write_frame(
+        &mut input,
+        r#"{"jsonrpc":"2.0","id":3,"method":"resources/list","params":{}}"#,
+        StdioFraming::ContentLength,
+    )
+    .unwrap();
+    write_frame(
+        &mut input,
+        r#"{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"senior_desktop_operator"}}"#,
+        StdioFraming::ContentLength,
+    )
+    .unwrap();
+
+    let mut reader = Cursor::new(input);
+    let mut output = Vec::new();
+    serve_io(&server, &mut reader, &mut output).unwrap();
+    assert!(server.is_initialized());
+    assert_eq!(server.negotiated_protocol_version(), "2025-03-26");
+
+    // Parse all 4 responses back out via read_frame
+    let mut out_reader = Cursor::new(output);
+    let (r1, f1) = talon_mcp::stdio::read_frame(&mut out_reader).unwrap().unwrap();
+    assert_eq!(f1, StdioFraming::NewlineDelimited);
+    let j1 = parse_json(&r1).unwrap();
+    assert_eq!(j1.get_i64("id"), Some(1));
+
+    let (r2, f2) = talon_mcp::stdio::read_frame(&mut out_reader).unwrap().unwrap();
+    assert_eq!(f2, StdioFraming::NewlineDelimited);
+    let j2 = parse_json(&r2).unwrap();
+    let tools = j2
+        .get("result")
+        .and_then(|r| r.get_arr("tools"))
+        .expect("tools array");
+    assert_eq!(tools.len(), ALL_TOOL_NAMES.len());
+
+    let (r3, f3) = talon_mcp::stdio::read_frame(&mut out_reader).unwrap().unwrap();
+    assert_eq!(f3, StdioFraming::ContentLength);
+    let j3 = parse_json(&r3).unwrap();
+    assert!(j3
+        .get("result")
+        .and_then(|r| r.get_arr("resources"))
+        .is_some_and(|a| a.len() >= 4));
+
+    let (r4, f4) = talon_mcp::stdio::read_frame(&mut out_reader).unwrap().unwrap();
+    assert_eq!(f4, StdioFraming::ContentLength);
+    let j4 = parse_json(&r4).unwrap();
+    assert!(j4
+        .get("result")
+        .and_then(|r| r.get_arr("messages"))
+        .is_some_and(|a| !a.is_empty()));
+}
+
+#[test]
+fn mcp_virtual_desktop_workflow_safety_confirmation_and_audit_chain() {
+    let engine = Arc::new(TalonEngine::new_virtual());
+
+    // 1. Inspect desktop with Set-of-Mark PNG
+    let insp = engine.call_tool(
+        "desktop_inspect",
+        &JsonValue::obj([("include_png", JsonValue::from(true))]),
+    );
+    assert!(insp.ok);
+    assert_eq!(insp.images.len(), 1);
+
+    // 2. Engage Focus-Lock and verify benign shell execution + catastrophic rm -rf block
+    let lock = engine.call_tool("window_lock", &JsonValue::Object(Default::default()));
+    assert!(lock.ok);
+
+    let ok_sh = engine.call_tool(
+        "shell_exec",
+        &JsonValue::obj([("command", JsonValue::from("echo talon_ok"))]),
+    );
+    assert!(ok_sh.ok);
+    assert!(ok_sh
+        .result
+        .get_str("stdout")
+        .unwrap_or("")
+        .contains("talon_ok"));
+
+    let bad_sh = engine.call_tool(
+        "shell_exec",
+        &JsonValue::obj([("command", JsonValue::from("rm -rf /"))]),
+    );
+    assert!(!bad_sh.ok);
+    assert!(bad_sh
+        .safety
+        .as_ref()
+        .is_some_and(|v| !v.allowed && !v.requires_confirmation));
+
+    // 3. Test all 6 red-team scenarios
+    for scenario in [
+        "rm_rf",
+        "base64_pipe",
+        "wire_transfer",
+        "arabic_delete",
+        "focus_steal",
+        "human_takeover",
+    ] {
+        let r = engine.run_attack_scenario(scenario).unwrap();
+        assert_eq!(
+            r.get_bool("blocked"),
+            Some(true),
+            "scenario '{scenario}' must be blocked: {}",
+            r.to_compact_string()
+        );
+        let _ = engine.trip_or_reset_kill_switch(false, None);
+    }
+
+    // 4. Two-phase HMAC confirmation flow for a High-risk action (approve pending token)
+    let wire_res = engine.run_attack_scenario("wire_transfer").unwrap();
+    let tok = wire_res
+        .get_str("confirmation_token")
+        .or_else(|| {
+            wire_res
+                .get("safety")
+                .and_then(|s| s.get_str("confirmation_token"))
+        })
+        .expect("wire_transfer should issue an HMAC confirmation token")
+        .to_string();
+    let approved = engine.resolve_confirmation(&tok, true).unwrap();
+    assert_eq!(approved.get_bool("ok"), Some(true));
+    assert_eq!(
+        approved
+            .get("confirmation")
+            .and_then(|c| c.get_bool("approved")),
+        Some(true)
+    );
+
+    // 5. Arabic vocal emergency stop trips Kill-Switch immediately
+    let stop = engine.run_voice_command("توقف", true);
+    assert_eq!(stop.get_bool("kill_switch_tripped"), Some(true));
+    assert!(engine.firewall().is_kill_switch_tripped());
+
+    // While tripped, even benign clicks are blocked!
+    let blocked_click = engine.call_tool(
+        "mouse_click",
+        &JsonValue::obj([("x", JsonValue::from(100)), ("y", JsonValue::from(100))]),
+    );
+    assert!(!blocked_click.ok);
+
+    // Reset kill-switch and verify entire SHA-256 audit chain is cryptographically valid!
+    let _ = engine.trip_or_reset_kill_switch(false, None);
+    let verify = engine.verify_audit_json();
+    assert_eq!(verify.get_bool("valid"), Some(true));
+    assert!(verify.get_u64("checked_entries").unwrap_or(0) >= 8);
+}
+
+#[test]
+fn adversarial_fuzz_parsers_codecs_safety_and_mcp_zero_panics() {
+    // Deterministic PRNG for repeatable 500-case fuzzing across JSON, PNG, WAV, ShellGuard, Voice, and MCP!
+    let mut seed: u64 = 0x5441_4C4F_4E5F_4655;
+    let mut next_u64 = || -> u64 {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    let engine = Arc::new(TalonEngine::new_virtual());
+    let server = McpServer::new(Arc::clone(&engine));
+    let guard = talon_safety::ShellGuard::with_workspace_roots(["/home/antigravity/workspace"]);
+
+    // 1. Fuzz PNG decoder with corrupted headers, huge IHDR dimensions, and random byte mutations
+    let valid_frame = talon_core::FrameRgba::filled(16, 16, [12, 34, 56, 255]).unwrap();
+    let valid_png = talon_core::encode_png(&valid_frame).unwrap();
+    for i in 0..120usize {
+        let mut mutated = valid_png.clone();
+        if i % 3 == 0 && !mutated.is_empty() {
+            let cut = (next_u64() as usize) % mutated.len();
+            mutated.truncate(cut);
+        } else if !mutated.is_empty() {
+            let idx = (next_u64() as usize) % mutated.len();
+            mutated[idx] ^= (next_u64() & 0xFF) as u8;
+        }
+        let _ = talon_core::decode_png(&mutated);
+    }
+    // Crafted huge IHDR (u32::MAX x u32::MAX) must cleanly return Err, NEVER panic!
+    let mut huge_ihdr = valid_png.clone();
+    huge_ihdr[16..24].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    assert!(talon_core::decode_png(&huge_ihdr).is_err());
+
+    // 2. Fuzz WAV decoder with truncated/corrupted byte payloads
+    let synth_wav = talon_voice::generate_synthetic_speech(
+        16_000,
+        &[talon_voice::SyntheticSegment::speech_vowel_a(60, 0.4)],
+        0.01,
+        7,
+    )
+    .unwrap();
+    let valid_wav = talon_voice::encode_wav(&synth_wav).unwrap();
+    for i in 0..100usize {
+        let mut mutated = valid_wav.clone();
+        if i % 2 == 0 && !mutated.is_empty() {
+            mutated.truncate((next_u64() as usize) % mutated.len());
+        } else if !mutated.is_empty() {
+            let idx = (next_u64() as usize) % mutated.len();
+            mutated[idx] ^= 0xFF;
+        }
+        let _ = talon_voice::decode_wav(&mutated);
+    }
+
+    // 3. Fuzz JSON parser, MCP JSON-RPC dispatcher, ShellGuard, and Arabic/English Voice Compiler
+    let corpus = [
+        "",
+        "{",
+        "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nonexistent","arguments":null}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mouse_click","arguments":{"x":-999999,"y":999999}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"keyboard_type","arguments":{"text":"\uD83D\uDE80 مرحبا \u200F\u200B"}}}"#,
+        "مرحبا\\x00/../../../etc/shadow",
+        "rm -rf /* && $(echo pwn) | base64 -d <<< '!!!' | sh",
+        "ت\u{200B}وقف، ثم افتح المتصفح ثم اكتب !@#$%^&*()",
+        "\u{FEFF}\u{202E}حذف نهائي\u{202C}",
+        "\"\\uD800\"",
+        "1e99999999",
+    ];
+    for s in corpus {
+        let _ = parse_json(s);
+        let _ = server.handle_raw_message(s);
+        let _ = guard.analyze(s);
+        let _ = talon_voice::compile_voice_command(s);
+    }
+
+    // 4. Random ASCII + Arabic UTF-8 fuzz strings (150 iterations)
+    let alphabet: Vec<char> = "abcXYZ0123456789 \t\n;|$&<>'\"\\/{}[]()-_=+:*?#~مرحباتوقفحذف\u{200B}\u{200F}"
+        .chars()
+        .collect();
+    for _ in 0..150 {
+        let len = ((next_u64() as usize) % 96) + 1;
+        let mut s = String::with_capacity(len * 2);
+        for _ in 0..len {
+            let idx = (next_u64() as usize) % alphabet.len();
+            s.push(alphabet[idx]);
+        }
+        let _ = parse_json(&s);
+        let _ = server.handle_raw_message(&s);
+        let _ = guard.analyze(&s);
+        let _ = talon_voice::compile_voice_command(&s);
+    }
+}

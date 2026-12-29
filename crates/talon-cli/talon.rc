@@ -1,0 +1,36 @@
+#include <winver.h>
+
+// Application Icon (multi-resolution 16..256px RGBA)
+1 ICON "../../assets/talon.ico"
+
+// Per-Monitor V2 DPI Awareness Manifest (RT_MANIFEST = 24)
+1 24 "talon.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     0,1,0,0
+PRODUCTVERSION  0,1,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "TALON Systems"
+            VALUE "FileDescription",  "TALON — Universal Computer-Use MCP Engine & Senior Safety Firewall"
+            VALUE "FileVersion",      "0.1.0.0"
+            VALUE "InternalName",     "talon"
+            VALUE "LegalCopyright",   "MIT License"
+            VALUE "OriginalFilename", "talon.exe"
+            VALUE "ProductName",      "TALON Computer-Use MCP"
+            VALUE "ProductVersion",   "0.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

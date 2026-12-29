@@ -1,0 +1,13 @@
+[package]
+name = "talon-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency HTTP/1.1, RFC 6455 WebSocket, MCP HTTP/SSE, and Embedded Mission Control UI Server for TALON"
+
+[dependencies]
+talon-core = { path = "../talon-core" }
+talon-os = { path = "../talon-os" }
+talon-safety = { path = "../talon-safety" }
+talon-voice = { path = "../talon-voice" }
+talon-mcp = { path = "../talon-mcp" }
