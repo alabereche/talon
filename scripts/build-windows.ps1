@@ -141,6 +141,9 @@ if (Test-Path (Join-Path $RepoRoot "assets\talon.ico")) {
 if (Test-Path (Join-Path $RepoRoot "assets\talon.png")) {
     Copy-Item -Force (Join-Path $RepoRoot "assets\talon.png") (Join-Path $distDir "talon.png")
 }
+if (Test-Path (Join-Path $RepoRoot "assets\talon-operator-rule.md")) {
+    Copy-Item -Force (Join-Path $RepoRoot "assets\talon-operator-rule.md") (Join-Path $distDir "talon-operator-rule.md")
+}
 Copy-Item -Force (Join-Path $RepoRoot "scripts\install-antigravity-mcp.ps1") (Join-Path $distDir "install-antigravity-mcp.ps1")
 
 $distExe = (Join-Path $distDir "talon.exe")

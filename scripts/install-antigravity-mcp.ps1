@@ -10,7 +10,8 @@ param(
     [Parameter(Mandatory = $false)]
     [string]$TalonExe = "",
     [ValidateSet("senior", "readonly", "permissive")]
-    [string]$Policy = "senior"
+    [string]$Policy = "senior",
+    [switch]$SkipRule
 )
 
 $ErrorActionPreference = "Stop"
@@ -63,11 +64,32 @@ $root.mcpServers["talon"] = [ordered]@{
 $jsonOut = $root | ConvertTo-Json -Depth 10
 [System.IO.File]::WriteAllText($configPath, $jsonOut, (New-Object System.Text.UTF8Encoding($false)))
 
+# Also install the universal TALON Operator Rule into ~/.gemini/config/rules/ so every
+# new Antigravity conversation follows zero-hallucination verification & authentic GUI rules.
+$ruleInstalledPath = $null
+if (-not $SkipRule) {
+    $ruleCandidates = @(
+        (Join-Path $PSScriptRoot "talon-operator-rule.md"),
+        (Join-Path $PSScriptRoot "..\assets\talon-operator-rule.md")
+    )
+    $ruleSrc = $ruleCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($ruleSrc) {
+        $rulesDir = Join-Path $configDir "rules"
+        New-Item -ItemType Directory -Force -Path $rulesDir | Out-Null
+        $ruleDst = Join-Path $rulesDir "talon-operator.md"
+        Copy-Item -Force $ruleSrc $ruleDst
+        $ruleInstalledPath = $ruleDst
+    }
+}
+
 Write-Host ""
 Write-Host "[SUCCESS] TALON is now registered in Antigravity MCP!" -ForegroundColor Green
 Write-Host "  Config : $configPath" -ForegroundColor White
 Write-Host "  Binary : $TalonExe" -ForegroundColor White
 Write-Host "  Policy : $Policy (Senior Safety Firewall active)" -ForegroundColor White
 Write-Host "  Audit  : $auditPath" -ForegroundColor White
+if ($ruleInstalledPath) {
+    Write-Host "  Rule   : $ruleInstalledPath" -ForegroundColor White
+}
 Write-Host ""
-Write-Host "Restart Antigravity to activate all 22 TALON Computer-Use tools." -ForegroundColor Cyan
+Write-Host "Restart Antigravity (or reload 'talon' in MCP Servers) to activate all 25 TALON tools." -ForegroundColor Cyan

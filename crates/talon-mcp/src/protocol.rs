@@ -346,7 +346,7 @@ impl McpServer {
             (
                 "instructions",
                 JsonValue::from(
-                    "TALON Senior Engineer Computer-Use MCP Server: prefer click_element(query) and wait_for_element(query, click_when_found=true) (backed by fast zero-screenshot native Windows UI Automation + visual target overlay) over screenshot-coordinate guessing, engage window_lock (Focus-Lock) before mutating UI input, batch local steps with action_sequence, proactively handle obvious benign UX friction (such as wait_for_element(query='تخطي'/'Skip', click_when_found=true) on ads or dismissing harmless 'Not now'/'لا شكراً' popups without ever approving payments, installs, or destructive actions), honor Safety Firewall HMAC confirmation tokens via safety_confirm, and stop immediately if the Human Takeover Kill-Switch trips.",
+                    "TALON Senior Engineer Computer-Use MCP Server (25 tools): (1) Prefer click_element(query) and wait_for_element(query, click_when_found=true) over coordinate guessing, and batch local click/type/hotkey steps with action_sequence. (2) Honor authentic GUI execution — when asked to draw, browse, click, or type inside an app, perform real mouse/keyboard actions instead of substituting hidden scripts unless explicitly requested. (3) NEVER claim a task is complete until you verify every requested sub-goal via screen_capture, window_list, or wait_for_element; report any unfinished step honestly. (4) For browser profiles (e.g. Chrome profiles), launch the browser and check its profile picker rather than assuming a Desktop shortcut. (5) Proactively handle benign UX friction (Skip Ad / تخطي, dismiss 'Restore pages?' / 'Not now' / 'لا شكراً') while strictly honoring Focus-Lock, Human Takeover Kill-Switch, and Safety Firewall HMAC confirmations. Read resource `talon://operator/playbook` for the complete operator discipline.",
                 ),
             ),
         ]))
@@ -402,6 +402,17 @@ impl McpServer {
                     "resources/read requires non-empty string 'uri'".to_string(),
                 )
             })?;
+
+        if uri == "talon://operator/playbook" {
+            return Ok(JsonValue::obj([(
+                "contents",
+                JsonValue::arr([JsonValue::obj([
+                    ("uri", JsonValue::from(uri)),
+                    ("mimeType", JsonValue::from("text/markdown")),
+                    ("text", JsonValue::from(OPERATOR_PLAYBOOK_MD)),
+                ])]),
+            )]));
+        }
 
         let data = match uri {
             "talon://desktop/status" => self.engine.status_json(),
@@ -464,14 +475,7 @@ impl McpServer {
         let text = format!(
             "You are operating TALON as a Senior Engineer Desktop Operator ({language}).\n\
              \n\
-             Mandatory Safe Computer-Use Protocol:\n\
-             1. INSPECT FIRST: Call `desktop_inspect` (hybrid OS Accessibility Tree + C11 Set-of-Mark boxes) before any click or keystroke. Prefer targeting elements by `som_id` rather than brittle hardcoded coordinates.\n\
-             2. LOCK FOCUS: Call `window_lock` (`action: \"lock\"`) on the intended target window before mutating actions so unexpected popups or focus-stealing notifications abort input instantaneously.\n\
-             3. WAIT FOR STABILITY & BATCH LOCAL STEPS: After launching apps, navigating pages, or clicking dialogs, call `wait_screen_stable` before issuing follow-up clicks so you never click a shifting button. Use `action_sequence` to batch purely local sequences (click + type + Enter) into a single round-trip.\n\
-             4. INTUITIVE SAFE HUMAN UX: Proactively resolve obvious, non-dangerous friction during a workflow so the user enjoys a seamless experience — for example, click 'Skip' / 'Skip Ad' / 'تخطي' when an ad interrupts a requested video, or dismiss harmless 'Not now' / 'لا شكراً' / 'What's new' banners blocking the requested app. NEVER auto-approve payments, installs, account changes, or destructive prompts.\n\
-             5. RESPECT SENIOR SAFETY FIREWALL: Never bypass password redaction, irreversible deletion (`Delete Forever` / `حذف نهائي`), financial transfers (`Wire Transfer`), or shell safety rules. When the firewall returns `requires_confirmation: true` with an HMAC `confirmation_token`, pause and ask the human operator to approve via `safety_confirm` or the Live Control Center UI before retrying with that token.\n\
-             6. HONOR HUMAN TAKEOVER KILL-SWITCH: If the human nudges the mouse or speaks an emergency stop (`توقف` / `stop`), automation halts unconditionally; never attempt to continue until the operator explicitly resets `kill_switch`.\n\
-             7. VERIFY AUDIT INTEGRITY: Conclude critical workflows with `audit_verify` to confirm an unbroken SHA-256 hash chain.\n\
+             {OPERATOR_PLAYBOOK_MD}\n\
              \n\
              Assigned Task: {task}"
         );
@@ -538,8 +542,46 @@ fn resource_definitions_json() -> Vec<JsonValue> {
             ),
             ("mimeType", JsonValue::from("application/json")),
         ]),
+        JsonValue::obj([
+            ("uri", JsonValue::from("talon://operator/playbook")),
+            ("name", JsonValue::from("TALON Senior Desktop Operator Playbook")),
+            (
+                "description",
+                JsonValue::from("Universal production rules for zero-hallucination verification, authentic GUI execution, fast UIA targeting, benign UX handling, and 5-layer safety discipline."),
+            ),
+            ("mimeType", JsonValue::from("text/markdown")),
+        ]),
     ]
 }
+
+/// Universal, client-agnostic Senior Desktop Operator Playbook compiled directly into TALON.
+pub const OPERATOR_PLAYBOOK_MD: &str = "\
+# TALON Senior Desktop Operator Playbook
+
+1. **ZERO-HALLUCINATION VERIFICATION (MANDATORY)**:
+   - NEVER claim a task or sub-step is complete until you verify the live result via `screen_capture`, `window_list`, or `wait_for_element`.
+   - Complete EVERY part of a multi-step request before replying. If any part could not be completed, state that honestly and specifically.
+
+2. **AUTHENTIC GUI EXECUTION (NO HIDDEN WORKAROUNDS)**:
+   - When the user asks to perform an action inside a desktop application (e.g. drawing in Paint, clicking/typing in a browser, adjusting volume, switching tabs), execute it genuinely using TALON's mouse and keyboard tools.
+   - Do NOT substitute hidden scripts or generated files unless the user explicitly asks for a scripted/programmatic approach.
+
+3. **FAST ZERO-SCREENSHOT TARGETING & BATCHING**:
+   - Prefer `click_element(query)` and `wait_for_element(query, click_when_found=true)` (backed by native OS Accessibility / Windows UI Automation) over guessing coordinates from scaled screenshots.
+   - Use `action_sequence` to batch purely local sequences (focus + click + type + Enter) into a single round-trip.
+   - After network navigation or app launch, wait for actual readiness (`wait_for_element` or `wait_screen_stable`) rather than blind short sleeps.
+
+4. **BROWSER PROFILES & MULTI-WINDOW AWARENESS**:
+   - When the user asks to open a named browser account/profile (e.g. Chrome profile), launch Chrome (`--new-window`) and inspect its profile picker window rather than assuming it is a Desktop shortcut.
+
+5. **INTUITIVE BENIGN HUMAN UX**:
+   - Proactively resolve obvious, non-dangerous friction blocking the user's goal: click `Skip` / `Skip Ad` / `تخطي` / `تخطي الإعلان` when an ad interrupts requested media, or dismiss harmless `Restore pages?`, `Not now`, `لا شكراً`, or `What's new` popups.
+   - NEVER auto-approve payments, installs, downloads, account/security changes, or destructive confirmations.
+
+6. **5-LAYER SENIOR SAFETY DISCIPLINE**:
+   - Engage `window_lock` (`action: \"lock\"`) on the target window before mutating UI actions, and release it (`action: \"unlock\"`) when finished.
+   - Honor `requires_confirmation: true` HMAC tokens via `safety_confirm` and halt immediately if the Human Takeover Kill-Switch trips.
+   - Conclude critical workflows with `audit_verify` to confirm an unbroken SHA-256 hash chain.";
 
 fn prompt_definitions_json() -> Vec<JsonValue> {
     vec![JsonValue::obj([

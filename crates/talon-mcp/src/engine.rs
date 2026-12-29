@@ -2006,10 +2006,45 @@ impl TalonEngine {
             Err(e) => return (err_outcome("mouse_click", e.to_string()), false, false),
         };
 
-        // Capture lightweight live UI tree & active window for semantic target resolution.
-        let snap = match self.controller.hybrid_inspect(false, None) {
-            Ok(s) => s,
-            Err(e) => return (err_outcome("mouse_click", e.to_string()), false, false),
+        // For `som_id` clicks, prefer the cached snapshot from the preceding `desktop_inspect`
+        // when it is fresh (<= 15 s) and targets the same active window — this guarantees stable
+        // `som_id` numbering between inspection and click while eliminating redundant captures.
+        const SNAPSHOT_CACHE_TTL_MS: u64 = 15_000;
+        let live_active_id = self
+            .controller
+            .driver()
+            .active_window()
+            .ok()
+            .flatten()
+            .map(|w| w.id);
+
+        let cached_snap = if let Some(sid) = som_id {
+            let now_ms = now_unix_ms();
+            let guard = self.last_snapshot.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|s| {
+                let same_window = s.active_window.as_ref().map(|w| w.id) == live_active_id;
+                let fresh = now_ms.saturating_sub(s.captured_at_ms) <= SNAPSHOT_CACHE_TTL_MS;
+                let has_sid = s.find_ui_node(sid).is_some() || s.find_som_box(sid).is_some();
+                if same_window && fresh && has_sid {
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let snap = match cached_snap {
+            Some(s) => s,
+            None => match self.controller.hybrid_inspect(false, None) {
+                Ok(s) => {
+                    let mut guard = self.last_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(s.clone());
+                    s
+                }
+                Err(e) => return (err_outcome("mouse_click", e.to_string()), false, false),
+            },
         };
 
         let (target_pt, target_node, siblings, resolved_som_id) = if let Some(sid) = som_id {

@@ -391,4 +391,43 @@ fn click_element_and_wait_for_element_semantic_targeting_and_safety() {
     );
     assert!(!timed_out.ok);
     assert_eq!(timed_out.result.get_bool("found"), Some(false));
+
+    // 4. som_id from desktop_inspect remains stable on subsequent mouse_click(som_id=...).
+    let inspect = engine.call_tool(
+        "desktop_inspect",
+        &JsonValue::obj([("include_som_png", JsonValue::from(false))]),
+    );
+    assert!(inspect.ok);
+    let boxes = inspect.result.get_arr("som_boxes").expect("som_boxes array");
+    let run_tests_box = boxes
+        .iter()
+        .find(|b| b.get_str("label") == Some("Run Tests"))
+        .expect("Run Tests som box");
+    let sid = run_tests_box.get_u64("id").expect("som_id");
+    let som_click = engine.call_tool(
+        "mouse_click",
+        &JsonValue::obj([
+            ("som_id", JsonValue::from(sid)),
+            ("instant", JsonValue::from(true)),
+        ]),
+    );
+    assert!(som_click.ok, "cached som_id click must succeed: {:?}", som_click.error_message);
+    assert_eq!(som_click.result.get_str("target_name"), Some("Run Tests"));
+
+    // 5. Built-in universal operator playbook resource is readable via MCP resources/read.
+    let server = McpServer::new(Arc::clone(&engine));
+    let res_raw = server
+        .handle_raw_message(
+            r#"{"jsonrpc":"2.0","id":77,"method":"resources/read","params":{"uri":"talon://operator/playbook"}}"#,
+        )
+        .expect("playbook response");
+    let res_json = parse_json(&res_raw).expect("valid playbook json");
+    let text = res_json
+        .get("result")
+        .and_then(|r| r.get_arr("contents"))
+        .and_then(|c| c.first())
+        .and_then(|item| item.get_str("text"))
+        .unwrap_or("");
+    assert!(text.contains("ZERO-HALLUCINATION VERIFICATION"));
+    assert!(text.contains("AUTHENTIC GUI EXECUTION"));
 }
