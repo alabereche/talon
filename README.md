@@ -10,7 +10,9 @@ TALON is a local Model Context Protocol (**MCP**) server and desktop automation 
 
 ## Demo
 
-**[Watch the continuous 67s HD demo (1080p, 6.85 MB)](assets/talon-demo.mp4)**
+
+https://github.com/user-attachments/assets/1d961006-7dca-49ac-8797-f9539fdb94a4
+
 
 Unedited end-to-end Windows run triggered by a single natural-language prompt — pasting the prompt, opening Chrome, building and styling a monthly sales & expenses report in Google Sheets with live formulas and a bar chart, verifying the net profit (`15,200`) in Windows Calculator, exporting the report as a PDF, closing Chrome and Calculator gracefully, and opening the finished PDF.
 
