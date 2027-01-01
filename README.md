@@ -4,9 +4,9 @@ TALON is a local Model Context Protocol (**MCP**) server and desktop automation 
 
 ---
 
-## Quick Install (Windows x64)
+## Quick Install
 
-### Option 1: One-Line PowerShell Install (No Rust Required)
+### Windows x64 (One-Line PowerShell, No Rust Required)
 
 ```powershell
 irm https://raw.githubusercontent.com/alabereche/talon/main/scripts/install.ps1 | iex
@@ -14,13 +14,21 @@ irm https://raw.githubusercontent.com/alabereche/talon/main/scripts/install.ps1 
 
 This downloads the latest GitHub Release, verifies its SHA-256 checksum, extracts `talon.exe` to `%LOCALAPPDATA%\TALON` (no administrator privileges required), adds it to your user `PATH`, and registers it automatically if Antigravity is installed.
 
-### Option 2: Install Using Your AI Assistant
+### Linux x86_64 (One-Line Shell, No Rust Required)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alabereche/talon/main/scripts/install.sh | sh
+```
+
+Downloads the latest Linux release tarball, verifies its SHA-256 checksum, and installs `talon` into `~/.local/bin` (no root required).
+
+### Install Using Your AI Assistant
 
 Paste this into Antigravity, Claude Code, or Cursor:
 
 > Install TALON from `https://github.com/alabereche/talon` by running `irm https://raw.githubusercontent.com/alabereche/talon/main/scripts/install.ps1 | iex`, then verify `talon version` and confirm the `talon` MCP server is registered.
 
-### Option 3: Build From Source (Offline, Zero External Crates)
+### Build From Source (Offline, Zero External Crates)
 
 Requires [Rust](https://rustup.rs/). On Windows, Visual Studio Build Tools (`cl.exe`, `lib.exe`, `rc.exe`) are detected automatically to enable native C11 vision acceleration; if absent, TALON compiles with its pure-Rust fallback.
 
@@ -156,3 +164,9 @@ Measured locally via `talon bench` on a 1280×720 RGBA frame:
 - Password field values are redacted before leaving the OS driver; PEM private key pastes are blocked.
 - The Mission Control HTTP/WebSocket server (`talon serve`) binds to `127.0.0.1` by default with loopback CORS and DNS-rebinding checks.
 - Every release artifact ships with a `SHA256SUMS.txt` file for integrity verification.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright (c) 2026-2027 Alaeddine Bereche.
