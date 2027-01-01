@@ -26,6 +26,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Linux X11 development headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev
+
       - name: Cache Cargo registry & build artifacts
         uses: actions/cache@v4
         with:
@@ -42,4 +46,4 @@ jobs:
         run: cargo test --workspace --release
 
       - name: Run virtual desktop smoke demo
-        run: ./target/release/talon demo --backend virtual
+        run: cargo run --release --bin talon -- demo --backend virtual
