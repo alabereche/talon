@@ -39,11 +39,19 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Build release binary
+      - name: Build, test, and verify (Windows x64)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
+
+      - name: Build release binary (Linux)
+        if: runner.os == 'Linux'
         run: cargo build --release --bin talon
 
-      - name: Run full workspace test suite
+      - name: Run full workspace test suite (Linux)
+        if: runner.os == 'Linux'
         run: cargo test --workspace --release
 
-      - name: Run virtual desktop smoke demo
+      - name: Run virtual desktop smoke demo (Linux)
+        if: runner.os == 'Linux'
         run: cargo run --release --bin talon -- demo --backend virtual
