@@ -778,6 +778,32 @@ impl DesktopDriver for VirtualDesktopDriver {
         Ok(())
     }
 
+    fn close_window(&self, window_id: u64) -> Result<(), TalonError> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| TalonError::Internal("virtual desktop mutex poisoned".to_string()))?;
+        let Some(win) = st.windows.iter_mut().find(|w| w.id == window_id && w.is_visible) else {
+            return Err(TalonError::InvalidArgument(format!(
+                "virtual window {} does not exist or is already closed",
+                window_id
+            )));
+        };
+        win.is_visible = false;
+        st.z_order.retain(|&id| id != window_id);
+        if let Some((fw, _)) = &st.focused_widget {
+            if *fw == window_id {
+                st.focused_widget = None;
+            }
+        }
+        if st.active_window_id == window_id {
+            st.active_window_id = st.z_order.last().copied().unwrap_or(0);
+        }
+        st.events.push(format!("close_window: {}", window_id));
+        st.dirty = true;
+        Ok(())
+    }
+
     fn ui_tree(&self, window_id: Option<u64>) -> Result<Vec<UiNode>, TalonError> {
         let st = self
             .state

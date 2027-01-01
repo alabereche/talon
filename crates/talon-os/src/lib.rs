@@ -31,7 +31,7 @@ use talon_core::TalonError;
 
 pub use driver::{
     ui_role_to_som_kind, DesktopController, DesktopDriver, InspectSnapshot, MotionStep,
-    HYBRID_IOU_DEDUP_THRESHOLD, STABLE_MAX_CHANGED_RATIO,
+    StableWaitReport, HYBRID_IOU_DEDUP_THRESHOLD, STABLE_MAX_CHANGED_RATIO,
 };
 #[cfg(target_os = "linux")]
 pub use linux_x11::{

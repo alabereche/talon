@@ -2,7 +2,7 @@
 
 use talon_core::{JsonValue, RiskLevel, SafetyVerdict, TalonError};
 
-/// Canonical list of all 22 TALON MCP tool names.
+/// Canonical list of all 26 TALON MCP tool names.
 pub const ALL_TOOL_NAMES: &[&str] = &[
     "desktop_inspect",
     "screen_capture",
@@ -16,6 +16,7 @@ pub const ALL_TOOL_NAMES: &[&str] = &[
     "keyboard_hotkey",
     "window_list",
     "window_focus",
+    "window_close",
     "window_lock",
     "clipboard_get",
     "clipboard_set",
@@ -183,6 +184,10 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
                             64,
                         ),
                     ),
+                    (
+                        "include_vision_boxes",
+                        prop_bool("Fuse unlabeled C11 computer-vision boxes alongside OS Accessibility nodes (default: true; set false for compact pure-UIA output)."),
+                    ),
                 ],
                 &[],
             ),
@@ -238,7 +243,7 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
         ),
         tool_def(
             "wait_screen_stable",
-            "Wait until the screen stops changing (SSIM >= min_ssim and changed_ratio <= 0.002 continuously for stable_ms). Recommended before clicking after animations or page loads.",
+            "Wait until the screen (or a specific window/region) stops changing (SSIM >= min_ssim and changed_ratio <= 0.002 continuously for stable_ms). Scoping to `window_id` or `region` prevents background clocks/animations from resetting stability.",
             schema_obj(
                 [
                     (
@@ -256,6 +261,38 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
                     (
                         "min_ssim",
                         prop_number("Minimum structural similarity threshold in [0.0, 1.0] (default: 0.99)."),
+                    ),
+                    (
+                        "window_id",
+                        prop_int_min("Optional window ID from `window_list` to monitor only that window's bounds.", 1),
+                    ),
+                    (
+                        "region",
+                        JsonValue::obj([
+                            ("type", JsonValue::from("object")),
+                            (
+                                "description",
+                                JsonValue::from("Optional screen rectangle {x, y, w, h} to monitor instead of the entire screen."),
+                            ),
+                            (
+                                "properties",
+                                JsonValue::obj([
+                                    ("x", prop_int("Left X coordinate in pixels.")),
+                                    ("y", prop_int("Top Y coordinate in pixels.")),
+                                    ("w", prop_int_min("Width in pixels (> 0).", 1)),
+                                    ("h", prop_int_min("Height in pixels (> 0).", 1)),
+                                ]),
+                            ),
+                            (
+                                "required",
+                                JsonValue::arr([
+                                    JsonValue::from("x"),
+                                    JsonValue::from("y"),
+                                    JsonValue::from("w"),
+                                    JsonValue::from("h"),
+                                ]),
+                            ),
+                        ]),
                     ),
                 ],
                 &[],
@@ -324,6 +361,7 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
             schema_obj(
                 [
                     ("som_id", prop_int_min("Set-of-Mark numeric element ID from `desktop_inspect`.", 1)),
+                    ("snapshot_id", prop_str("Optional `snapshot_id` returned by `desktop_inspect` to guarantee `som_id` has not drifted.")),
                     ("x", prop_int("Screen X coordinate (used when `som_id` is omitted).")),
                     ("y", prop_int("Screen Y coordinate (used when `som_id` is omitted).")),
                     ("button", prop_enum("Mouse button to click (default: left).", &["left", "right", "middle"])),
@@ -428,6 +466,19 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
             false,
         ),
         tool_def(
+            "window_close",
+            "Gracefully close a desktop window by `window_id` or `title` substring (sends Win32 WM_CLOSE, respecting save prompts rather than force-killing the process). Automatically releases Focus-Lock if the closed window was locked.",
+            schema_obj(
+                [
+                    ("window_id", prop_int_min("Numeric window ID from `window_list`.", 1)),
+                    ("title", prop_str("Case-insensitive substring matching window title or application class.")),
+                ],
+                &[],
+            ),
+            false,
+            true,
+        ),
+        tool_def(
             "window_lock",
             "Engage, release, or inspect TALON's Focus-Lock guard. While locked, any unexpected focus steal or popup immediately aborts mutating clicks/typing/hotkeys.",
             schema_obj(
@@ -470,10 +521,10 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
         ),
         tool_def(
             "app_launch",
-            "Launch a desktop application process after routing the executable and arguments through the Senior Safety Firewall.",
+            "Launch a desktop application (automatically resolving Windows Registry App Paths such as chrome.exe / msedge.exe) or open a safe URL/protocol directly (https://, whatsapp:, mailto:) without cmd.exe shell escaping issues, after routing through the Senior Safety Firewall.",
             schema_obj(
                 [
-                    ("command", prop_str("Executable name or path to launch.")),
+                    ("command", prop_str("Executable name/path (e.g. 'chrome.exe', 'mspaint.exe') or safe URL/URI (e.g. 'https://youtube.com', 'whatsapp:').")),
                     (
                         "args",
                         JsonValue::obj([

@@ -164,6 +164,8 @@ extern "system" {
     fn GetForegroundWindow() -> HWND;
     fn SetForegroundWindow(hwnd: HWND) -> BOOL;
     fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> BOOL;
+    fn PostMessageW(hwnd: HWND, msg: UINT, w_param: usize, l_param: LPARAM) -> BOOL;
+    fn IsWindow(hwnd: HWND) -> BOOL;
     fn OpenClipboard(hwnd_new_owner: HWND) -> BOOL;
     fn CloseClipboard() -> BOOL;
     fn EmptyClipboard() -> BOOL;
@@ -199,6 +201,45 @@ extern "system" {
     ) -> BOOL;
     fn FillRect(hdc: HDC, lprc: *const RECT, hbr: *mut c_void) -> i32;
     fn UpdateWindow(hwnd: HWND) -> BOOL;
+}
+
+type HKEY = *mut c_void;
+const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
+const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002usize as HKEY;
+const KEY_READ: DWORD = 0x0002_0019;
+const WM_CLOSE: UINT = 0x0010;
+const SW_SHOWNORMAL: i32 = 1;
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegOpenKeyExW(
+        h_key: HKEY,
+        lp_sub_key: *const u16,
+        ul_options: DWORD,
+        sam_desired: DWORD,
+        phk_result: *mut HKEY,
+    ) -> i32;
+    fn RegQueryValueExW(
+        h_key: HKEY,
+        lp_value_name: *const u16,
+        lp_reserved: *mut DWORD,
+        lp_type: *mut DWORD,
+        lp_data: *mut u8,
+        lpcb_data: *mut DWORD,
+    ) -> i32;
+    fn RegCloseKey(h_key: HKEY) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: HWND,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
 }
 
 #[repr(C)]
@@ -1346,6 +1387,24 @@ impl DesktopDriver for WindowsWin32Driver {
         Ok(())
     }
 
+    fn close_window(&self, window_id: u64) -> Result<(), TalonError> {
+        let hwnd = window_id as usize as HWND;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return Err(TalonError::InvalidArgument(format!(
+                "invalid or already closed HWND 0x{:X}",
+                window_id
+            )));
+        }
+        let posted = unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        if posted == 0 {
+            return Err(TalonError::Io(format!(
+                "Win32 PostMessageW(0x{:X}, WM_CLOSE) failed",
+                window_id
+            )));
+        }
+        Ok(())
+    }
+
     fn ui_tree(&self, window_id: Option<u64>) -> Result<Vec<UiNode>, TalonError> {
         struct ChildEnum {
             next_id: u32,
@@ -1533,19 +1592,67 @@ impl DesktopDriver for WindowsWin32Driver {
     }
 
     fn launch_app(&self, command: &str, args: &[String]) -> Result<u32, TalonError> {
-        if command.trim().is_empty() {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
             return Err(TalonError::InvalidArgument(
                 "launch_app command must not be empty".to_string(),
             ));
         }
-        let child = Command::new(command)
+
+        // 1. Direct URL / safe app-protocol launch via Win32 ShellExecuteW (bypasses cmd.exe so
+        //    query strings with `&` never break or risk shell injection).
+        if let Some(scheme) = extract_uri_scheme(trimmed) {
+            if !is_safe_launch_uri_scheme(&scheme) {
+                return Err(TalonError::SafetyBlocked {
+                    rule_id: "LAUNCH-UNSAFE-SCHEME".to_string(),
+                    reason: format!(
+                        "blocked launching potentially unsafe URI scheme '{scheme}:' via app_launch"
+                    ),
+                });
+            }
+            shell_execute_open(trimmed, args)?;
+            return Ok(0);
+        }
+
+        // 2. Try spawning directly via PATH / explicit filesystem path.
+        match Command::new(trimmed)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| TalonError::Io(format!("failed to launch '{}': {}", command, e)))?;
-        Ok(child.id())
+        {
+            Ok(child) => return Ok(child.id()),
+            Err(first_err) if first_err.kind() == std::io::ErrorKind::NotFound => {
+                // 3. Resolve registered GUI apps (chrome.exe, msedge.exe, firefox.exe, etc.)
+                //    from Windows Registry App Paths (HKCU then HKLM) so we preserve the real PID!
+                if let Some(resolved_path) = resolve_windows_app_path(trimmed) {
+                    let child = Command::new(&resolved_path)
+                        .args(args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|e| {
+                            TalonError::Io(format!(
+                                "failed to launch '{}' (resolved to '{}'): {}",
+                                trimmed, resolved_path, e
+                            ))
+                        })?;
+                    return Ok(child.id());
+                }
+                return Err(TalonError::Io(format!(
+                    "failed to launch '{}': {} (checked PATH and Windows App Paths registry)",
+                    trimmed, first_err
+                )));
+            }
+            Err(e) => {
+                return Err(TalonError::Io(format!(
+                    "failed to launch '{}': {}",
+                    trimmed, e
+                )));
+            }
+        }
     }
 
     fn highlight_rect(&self, rect: Rect, duration_ms: u64) {
@@ -1553,12 +1660,22 @@ impl DesktopDriver for WindowsWin32Driver {
             return;
         }
         let dur = duration_ms.clamp(80, 1500);
-        // Expand slightly so the glowing border frames the element cleanly without covering text.
+        // Draw 4 thin click-through border edge strips strictly OUTSIDE the target rect so
+        // ZERO overlay HWNDs ever overlap the interior of the target element (prevents
+        // WinUI 3 / WhatsApp / DirectComposition pointer-hit interference).
         let pad = 3i32;
+        let t = 3i32;
         let x = rect.x.saturating_sub(pad);
         let y = rect.y.saturating_sub(pad);
         let w = rect.w.saturating_add(pad * 2);
         let h = rect.h.saturating_add(pad * 2);
+
+        let strips = [
+            (x, y, w, t),                                 // top
+            (x, y.saturating_add(h - t), w, t),           // bottom
+            (x, y.saturating_add(t), t, (h - t * 2).max(1)), // left
+            (x.saturating_add(w - t), y.saturating_add(t), t, (h - t * 2).max(1)), // right
+        ];
 
         std::thread::spawn(move || {
             const WS_POPUP: DWORD = 0x8000_0000;
@@ -1568,82 +1685,224 @@ impl DesktopDriver for WindowsWin32Driver {
             const WS_EX_LAYERED: DWORD = 0x0008_0000;
             const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
             const SW_SHOWNOACTIVATE: i32 = 4;
-            const LWA_COLORKEY: DWORD = 0x0000_0001;
             const LWA_ALPHA: DWORD = 0x0000_0002;
-            // Color-key pure magenta (0x00FF00FF in BGR) as 100% transparent interior;
-            // border is vivid electric cyan (RGB 0, 229, 255 -> BGR 0x00FFE500).
-            const COLORKEY_BG: DWORD = 0x00FF_00FF;
+            // Vivid electric cyan (RGB 0, 229, 255 -> BGR 0x00FFE500).
             const BORDER_CYAN: DWORD = 0x00FF_E500;
 
             let static_cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
             let title_w: Vec<u16> = "\0".encode_utf16().collect();
-
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    WS_EX_TOPMOST
-                        | WS_EX_TRANSPARENT
-                        | WS_EX_TOOLWINDOW
-                        | WS_EX_LAYERED
-                        | WS_EX_NOACTIVATE,
-                    static_cls.as_ptr(),
-                    title_w.as_ptr(),
-                    WS_POPUP,
-                    x,
-                    y,
-                    w,
-                    h,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            };
-            if hwnd.is_null() {
+            let mut hwnds: Vec<HWND> = Vec::with_capacity(4);
+            let border_brush = unsafe { CreateSolidBrush(BORDER_CYAN) };
+            if border_brush.is_null() {
                 return;
             }
 
-            unsafe {
-                let _ = SetLayeredWindowAttributes(hwnd, COLORKEY_BG, 230, LWA_COLORKEY | LWA_ALPHA);
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                let _ = UpdateWindow(hwnd);
-
-                let hdc = GetDC(hwnd);
-                if !hdc.is_null() {
-                    let bg_brush = CreateSolidBrush(COLORKEY_BG);
-                    let border_brush = CreateSolidBrush(BORDER_CYAN);
-                    if !bg_brush.is_null() && !border_brush.is_null() {
-                        let full = RECT {
+            for (sx, sy, sw, sh) in strips {
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        WS_EX_TOPMOST
+                            | WS_EX_TRANSPARENT
+                            | WS_EX_TOOLWINDOW
+                            | WS_EX_LAYERED
+                            | WS_EX_NOACTIVATE,
+                        static_cls.as_ptr(),
+                        title_w.as_ptr(),
+                        WS_POPUP,
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
+                };
+                if hwnd.is_null() {
+                    continue;
+                }
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(hwnd, 0, 225, LWA_ALPHA);
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    let _ = UpdateWindow(hwnd);
+                    let hdc = GetDC(hwnd);
+                    if !hdc.is_null() {
+                        let rc = RECT {
                             left: 0,
                             top: 0,
-                            right: w,
-                            bottom: h,
+                            right: sw,
+                            bottom: sh,
                         };
-                        let _ = FillRect(hdc, &full, bg_brush);
-
-                        let t = 3i32; // crisp 3px glowing border
-                        let top = RECT { left: 0, top: 0, right: w, bottom: t };
-                        let bottom = RECT { left: 0, top: (h - t).max(0), right: w, bottom: h };
-                        let left = RECT { left: 0, top: 0, right: t, bottom: h };
-                        let right = RECT { left: (w - t).max(0), top: 0, right: w, bottom: h };
-                        let _ = FillRect(hdc, &top, border_brush);
-                        let _ = FillRect(hdc, &bottom, border_brush);
-                        let _ = FillRect(hdc, &left, border_brush);
-                        let _ = FillRect(hdc, &right, border_brush);
+                        let _ = FillRect(hdc, &rc, border_brush);
+                        let _ = ReleaseDC(hwnd, hdc);
                     }
-                    if !bg_brush.is_null() {
-                        let _ = DeleteObject(bg_brush);
-                    }
-                    if !border_brush.is_null() {
-                        let _ = DeleteObject(border_brush);
-                    }
-                    let _ = ReleaseDC(hwnd, hdc);
                 }
+                hwnds.push(hwnd);
+            }
+
+            unsafe {
+                let _ = DeleteObject(border_brush);
+            }
+            if hwnds.is_empty() {
+                return;
             }
 
             std::thread::sleep(std::time::Duration::from_millis(dur));
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+            for hwnd in hwnds {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
         });
+    }
+}
+
+fn extract_uri_scheme(s: &str) -> Option<String> {
+    let colon = s.find(':')?;
+    // Ignore Windows drive letters like `C:\...` or `D:/...`.
+    if colon <= 1 {
+        return None;
+    }
+    let prefix = &s[..colon];
+    if prefix
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
+        Some(prefix.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn is_safe_launch_uri_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "http"
+            | "https"
+            | "mailto"
+            | "whatsapp"
+            | "ms-settings"
+            | "steam"
+            | "spotify"
+            | "vscode"
+            | "discord"
+            | "tg"
+    )
+}
+
+fn shell_execute_open(target: &str, args: &[String]) -> Result<(), TalonError> {
+    let op_w: Vec<u16> = "open\0".encode_utf16().collect();
+    let file_w: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let params_joined = args.join(" ");
+    let params_w: Vec<u16> = params_joined
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let params_ptr = if args.is_empty() {
+        ptr::null()
+    } else {
+        params_w.as_ptr()
+    };
+    let res = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            op_w.as_ptr(),
+            file_w.as_ptr(),
+            params_ptr,
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Per Win32 documentation, ShellExecuteW returns > 32 on success.
+    if res > 32 {
+        Ok(())
+    } else {
+        Err(TalonError::Io(format!(
+            "Win32 ShellExecuteW('open', '{}') failed with code {}",
+            target, res
+        )))
+    }
+}
+
+fn resolve_windows_app_path(command: &str) -> Option<String> {
+    // Only resolve bare filenames without directory separators.
+    if command.contains('\\') || command.contains('/') {
+        return None;
+    }
+    let mut candidates = Vec::with_capacity(2);
+    candidates.push(command.to_string());
+    if !command.to_ascii_lowercase().ends_with(".exe") {
+        candidates.push(format!("{command}.exe"));
+    }
+
+    for exe in &candidates {
+        let subkey = format!(
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{}",
+            exe
+        );
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            if let Some(val) = read_reg_default_string(root, &subkey) {
+                let cleaned = val.trim().trim_matches('"').to_string();
+                if !cleaned.is_empty() && std::path::Path::new(&cleaned).exists() {
+                    return Some(cleaned);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_reg_default_string(root: HKEY, subkey: &str) -> Option<String> {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey: HKEY = ptr::null_mut();
+    let status = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status != 0 || hkey.is_null() {
+        return None;
+    }
+    let mut reg_type: DWORD = 0;
+    let mut byte_len: DWORD = 0;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            ptr::null(),
+            ptr::null_mut(),
+            &mut reg_type,
+            ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if q1 != 0 || byte_len == 0 || byte_len > 32_768 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return None;
+    }
+    let mut buf = vec![0u8; byte_len as usize];
+    let q2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            ptr::null(),
+            ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr(),
+            &mut byte_len,
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if q2 != 0 {
+        return None;
+    }
+    // REG_SZ (1) or REG_EXPAND_SZ (2), UTF-16LE
+    let u16s: Vec<u16> = buf[..(byte_len as usize)]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&w| w != 0)
+        .collect();
+    if u16s.is_empty() {
+        None
+    } else {
+        Some(String::from_utf16_lossy(&u16s))
     }
 }

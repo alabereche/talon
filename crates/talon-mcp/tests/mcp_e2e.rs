@@ -431,3 +431,209 @@ fn click_element_and_wait_for_element_semantic_targeting_and_safety() {
     assert!(text.contains("ZERO-HALLUCINATION VERIFICATION"));
     assert!(text.contains("AUTHENTIC GUI EXECUTION"));
 }
+
+#[test]
+fn field_feedback_fixes_regression_suite() {
+    use talon_core::{Point, Rect, UiNode, UiRole};
+    use talon_safety::{KillSwitch, UiActionKind, UiActionRequest, UiGuard};
+
+    let engine = Arc::new(TalonEngine::new_virtual());
+
+    // 1. desktop_inspect emits snapshot_id + scale_x/scale_y; stale snapshot_id & window switch
+    //    reject mouse_click(som_id=...) cleanly instead of silently clicking another element.
+    let inspect = engine.call_tool(
+        "desktop_inspect",
+        &JsonValue::obj([
+            ("include_som_png", JsonValue::from(false)),
+            ("include_vision_boxes", JsonValue::from(false)),
+        ]),
+    );
+    assert!(inspect.ok);
+    let snap_id = inspect
+        .result
+        .get_str("snapshot_id")
+        .expect("snapshot_id must be present")
+        .to_string();
+    assert!(snap_id.starts_with("snap-"));
+    assert_eq!(inspect.result.get_u64("vision_fused_count"), Some(0));
+
+    let boxes = inspect.result.get_arr("som_boxes").expect("som_boxes");
+    let first_sid = boxes[0].get_u64("id").expect("first som_id");
+
+    // Coordinate click (x, y) must NOT pair a transient som_id with the cached snapshot_id.
+    let coord_click = engine.call_tool(
+        "mouse_click",
+        &JsonValue::obj([
+            ("x", JsonValue::from(100)),
+            ("y", JsonValue::from(100)),
+            ("instant", JsonValue::from(true)),
+        ]),
+    );
+    assert!(coord_click.ok);
+    assert_eq!(coord_click.result.get_str("snapshot_id"), None);
+    assert_eq!(coord_click.result.get_u64("som_id"), None);
+
+    // Wrong snapshot_id must be rejected cleanly.
+    let stale_click = engine.call_tool(
+        "mouse_click",
+        &JsonValue::obj([
+            ("som_id", JsonValue::from(first_sid)),
+            ("snapshot_id", JsonValue::from("snap-999999")),
+            ("instant", JsonValue::from(true)),
+        ]),
+    );
+    assert!(!stale_click.ok);
+    assert!(
+        stale_click
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("stale snapshot_id"),
+        "expected stale snapshot_id error, got {:?}",
+        stale_click.error_message
+    );
+
+    // Switching active window invalidates cached som_id instead of re-indexing & clicking wrong element.
+    let wins = engine.call_tool("window_list", &JsonValue::Object(Default::default()));
+    let win_arr = wins.result.get_arr("windows").expect("windows array");
+    assert!(win_arr.len() >= 2);
+    let active_id = wins.result.get_u64("active_window_id").unwrap_or(0);
+    let other_win_id = win_arr
+        .iter()
+        .find_map(|w| {
+            let id = w.get_u64("id")?;
+            if id != active_id { Some(id) } else { None }
+        })
+        .expect("second window");
+    assert!(
+        engine
+            .call_tool(
+                "window_focus",
+                &JsonValue::obj([("window_id", JsonValue::from(other_win_id))]),
+            )
+            .ok
+    );
+    let changed_win_click = engine.call_tool(
+        "mouse_click",
+        &JsonValue::obj([
+            ("som_id", JsonValue::from(first_sid)),
+            ("instant", JsonValue::from(true)),
+        ]),
+    );
+    assert!(!changed_win_click.ok);
+    assert!(
+        changed_win_click
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("active window changed"),
+        "expected active window changed error, got {:?}",
+        changed_win_click.error_message
+    );
+
+    // 2. screen_capture(max_width=640) exposes native dimensions and exact scale factors.
+    let cap = engine.call_tool(
+        "screen_capture",
+        &JsonValue::obj([("max_width", JsonValue::from(640))]),
+    );
+    assert!(cap.ok);
+    assert_eq!(cap.result.get_u64("width"), Some(640));
+    assert_eq!(cap.result.get_u64("height"), Some(360));
+    assert_eq!(cap.result.get_u64("native_width"), Some(1280));
+    assert_eq!(cap.result.get_u64("native_height"), Some(720));
+    assert_eq!(cap.result.get_f64("scale_x"), Some(2.0));
+    assert_eq!(cap.result.get_f64("scale_y"), Some(2.0));
+
+    // 3. wait_screen_stable supports window_id & returns reset_count / max_consecutive_stable_ms.
+    let stable = engine.call_tool(
+        "wait_screen_stable",
+        &JsonValue::obj([
+            ("window_id", JsonValue::from(other_win_id)),
+            ("timeout_ms", JsonValue::from(1000)),
+            ("stable_ms", JsonValue::from(40)),
+            ("poll_ms", JsonValue::from(15)),
+        ]),
+    );
+    assert!(stable.ok, "wait_screen_stable failed: {:?}", stable.error_message);
+    assert_eq!(stable.result.get_bool("stable"), Some(true));
+    assert!(stable.result.get("reset_count").is_some());
+    assert!(stable.result.get("max_consecutive_stable_ms").is_some());
+    assert!(stable.result.get("region").is_some());
+
+    // 4. keyboard_type reports target_role & focused_editable.
+    let typed = engine.call_tool(
+        "keyboard_type",
+        &JsonValue::obj([("text", JsonValue::from("hello"))]),
+    );
+    assert!(typed.ok);
+    assert!(typed.result.get("focused_editable").is_some());
+    assert!(typed.result.get("target_role").is_some());
+
+    // 5. window_close gracefully closes the window and releases Focus-Lock automatically.
+    assert!(
+        engine
+            .call_tool(
+                "window_lock",
+                &JsonValue::obj([
+                    ("action", JsonValue::from("lock")),
+                    ("window_id", JsonValue::from(other_win_id)),
+                ]),
+            )
+            .ok
+    );
+    let closed = engine.call_tool(
+        "window_close",
+        &JsonValue::obj([("window_id", JsonValue::from(other_win_id))]),
+    );
+    assert!(closed.ok, "window_close failed: {:?}", closed.error_message);
+    assert_eq!(closed.result.get_bool("closed"), Some(true));
+    assert_eq!(closed.result.get_bool("focus_lock_released"), Some(true));
+
+    // 6. UI-SECRET-FIELD does not false-positive on Chrome "Google Password Manager - pinned"
+    //    toolbar chrome while still gating genuine password fields.
+    let guard = UiGuard::new();
+    let link_node = UiNode {
+        som_id: 10,
+        node_id: "uia-link".into(),
+        role: UiRole::Link,
+        name: "Programming Project".into(),
+        value: None,
+        bounds: Rect::new(1300, 400, 200, 32),
+        enabled: true,
+        focused: false,
+        sensitive: false,
+        children: Vec::new(),
+    };
+    let req_chrome = UiActionRequest::new(UiActionKind::Click)
+        .with_target(link_node)
+        .with_sibling_labels(["Google Password Manager - pinned"]);
+    let res_chrome = guard.evaluate(&req_chrome);
+    assert_ne!(res_chrome.rule_id, "UI-SECRET-FIELD");
+
+    let pwd_node = UiNode {
+        som_id: 11,
+        node_id: "uia-pwd".into(),
+        role: UiRole::PasswordField,
+        name: "Password".into(),
+        value: None,
+        bounds: Rect::new(400, 400, 200, 32),
+        enabled: true,
+        focused: true,
+        sensitive: true,
+        children: Vec::new(),
+    };
+    let req_pwd = UiActionRequest::new(UiActionKind::TypeText)
+        .with_target(pwd_node)
+        .with_text("hunter2");
+    assert_eq!(guard.evaluate(&req_pwd).rule_id, "UI-SECRET-FIELD");
+
+    // 7. KillSwitch re-arms across idle gaps (> 5s between user turns) while staying strict
+    //    during active automation (<= 5s).
+    let ks = KillSwitch::new();
+    ks.record_agent_cursor(Point::new(200, 200), 10_000);
+    // Natural human move after 10 seconds idle -> re-arms without false trip.
+    assert!(ks.check_human_takeover(Point::new(900, 500), 20_000).is_none());
+    // Sudden human move 50ms later during active motion -> immediate trip!
+    assert!(ks.check_human_takeover(Point::new(1100, 500), 20_050).is_some());
+    assert!(ks.is_tripped());
+}

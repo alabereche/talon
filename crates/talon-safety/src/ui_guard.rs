@@ -626,6 +626,23 @@ const SECRET_FIELD_PHRASES: &[&str] = &[
     "رمز cvv",
 ];
 
+/// Browser toolbar chrome icons (e.g. Chrome's pinned "Google Password Manager - pinned"
+/// button at the top-right toolbar) must not taint unrelated webpage links or the address bar
+/// when inspected as sibling labels.
+fn is_browser_chrome_password_ui(norm_label: &str) -> bool {
+    const TOOLBAR_CHROME_LABELS: &[&str] = &[
+        "google password manager",
+        "password manager",
+        "passwords and autofill",
+        "manage passwords",
+        "saved passwords",
+        "مدير كلمات المرور",
+    ];
+    TOOLBAR_CHROME_LABELS
+        .iter()
+        .any(|&lbl| norm_label.contains(lbl))
+}
+
 fn evaluate_secret_field(req: &UiActionRequest) -> Option<UiAssessment> {
     let mut is_secret = false;
     let mut matched_reason = String::new();
@@ -654,18 +671,32 @@ fn evaluate_secret_field(req: &UiActionRequest) -> Option<UiAssessment> {
     if !is_secret {
         for sib in &req.sibling_labels {
             let norm_sib = normalize_bilingual_text(sib);
+            if is_browser_chrome_password_ui(&norm_sib) {
+                continue;
+            }
             if let Some(p) = find_matching_phrase(&norm_sib, SECRET_FIELD_PHRASES) {
-                // Only treat sibling secret label as protecting an input/text/unknown node or read action.
-                let relevant_role = req.target.as_ref().is_none_or(|n| {
-                    matches!(
-                        n.role,
-                        UiRole::TextField
-                            | UiRole::PasswordField
-                            | UiRole::Text
-                            | UiRole::Unknown
-                            | UiRole::Panel
-                    )
-                });
+                // Only treat sibling secret label as protecting an actual editable/input control
+                // (or a read action), never unrelated webpage links/text/panels during clicks.
+                let relevant_role = match req.action {
+                    UiActionKind::Click | UiActionKind::DoubleClick | UiActionKind::RightClick => {
+                        req.target.as_ref().is_some_and(|n| {
+                            matches!(
+                                n.role,
+                                UiRole::TextField | UiRole::PasswordField | UiRole::Unknown
+                            )
+                        })
+                    }
+                    _ => req.target.as_ref().is_none_or(|n| {
+                        matches!(
+                            n.role,
+                            UiRole::TextField
+                                | UiRole::PasswordField
+                                | UiRole::Text
+                                | UiRole::Unknown
+                                | UiRole::Panel
+                        )
+                    }),
+                };
                 if relevant_role || req.action == UiActionKind::ReadValue {
                     is_secret = true;
                     matched_reason = format!(

@@ -66,6 +66,16 @@ pub trait DesktopDriver: Send + Sync {
     /// Raises and focuses the window identified by `window_id`.
     fn focus_window(&self, window_id: u64) -> Result<(), TalonError>;
 
+    /// Requests a graceful close of the window identified by `window_id` (e.g. Win32
+    /// `WM_CLOSE`, respecting unsaved-document prompts rather than forcefully killing the PID).
+    fn close_window(&self, window_id: u64) -> Result<(), TalonError> {
+        Err(TalonError::Io(format!(
+            "graceful close_window({}) is not supported on backend '{}'",
+            window_id,
+            self.backend_name()
+        )))
+    }
+
     /// Retrieves the structured accessibility / UI element tree for `window_id`
     /// (or for the active window / desktop when `window_id` is `None`).
     fn ui_tree(&self, window_id: Option<u64>) -> Result<Vec<UiNode>, TalonError>;
@@ -104,6 +114,16 @@ pub struct MotionStep {
     pub next: Point,
 }
 
+/// Diagnostics returned by [`DesktopController::wait_screen_stable_in_region`].
+#[derive(Debug, Clone)]
+pub struct StableWaitReport {
+    pub diff: FrameDiff,
+    pub reset_count: u32,
+    pub max_consecutive_stable_ms: u64,
+    pub last_unstable_rect: Option<Rect>,
+    pub region: Option<Rect>,
+}
+
 /// Complete hybrid desktop inspection snapshot fusing OS Accessibility Tree nodes
 /// with C11 computer-vision UI box detections and optional Set-of-Mark PNG rendering.
 #[derive(Debug, Clone)]
@@ -124,6 +144,9 @@ pub struct InspectSnapshot {
     pub vision_fused_count: usize,
     /// SHA-256 hex digest of the raw captured RGBA screen buffer.
     pub frame_sha256: String,
+    /// Compact 320x180 downscaled RGBA thumbnail used for sub-2ms visual staleness checks
+    /// before executing cached `som_id` clicks.
+    pub screen_thumb: Option<FrameRgba>,
     /// Optional PNG-encoded screenshot overlaid with crisp Set-of-Mark badges.
     pub som_png: Option<Vec<u8>>,
     /// Width of `som_png` (or full screen width if `som_png` is `None`).
@@ -305,9 +328,15 @@ impl DesktopController {
     where
         F: FnMut(MotionStep) -> Result<(), TalonError>,
     {
+        let instant = cfg.instant;
         self.move_mouse_human(target, cfg, on_step)?;
+        if !instant {
+            // Brief hover settle so WinUI 3 (WhatsApp), Electron, and WPF register PointerEntered
+            // before PointerPressed arrives.
+            thread::sleep(Duration::from_millis(16));
+        }
         self.driver.mouse_button(button, true)?;
-        thread::sleep(Duration::from_millis(12));
+        thread::sleep(Duration::from_millis(if instant { 12 } else { 28 }));
         self.driver.mouse_button(button, false)?;
         Ok(())
     }
@@ -323,10 +352,14 @@ impl DesktopController {
     where
         F: FnMut(MotionStep) -> Result<(), TalonError>,
     {
+        let instant = cfg.instant;
         self.move_mouse_human(target, cfg, on_step)?;
+        if !instant {
+            thread::sleep(Duration::from_millis(16));
+        }
         for click_idx in 0..2 {
             self.driver.mouse_button(button, true)?;
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(if instant { 10 } else { 18 }));
             self.driver.mouse_button(button, false)?;
             if click_idx == 0 {
                 thread::sleep(Duration::from_millis(45));
@@ -369,14 +402,35 @@ impl DesktopController {
         poll_ms: u64,
         min_ssim: f64,
     ) -> Result<FrameDiff, TalonError> {
+        self.wait_screen_stable_in_region(None, timeout_ms, stable_ms, poll_ms, min_ssim)
+            .map(|r| r.diff)
+    }
+
+    /// Polls screen frames (optionally scoped to `region` so background clocks, animations, or
+    /// other windows do not reset stability) until consecutive frames satisfy
+    /// `diff.ssim >= min_ssim && diff.changed_ratio <= 0.002` continuously for `stable_ms`.
+    ///
+    /// On timeout, includes rich diagnostics (`reset_count`, `max_consecutive_stable_ms`,
+    /// `last_diff_rect`) so callers can immediately see what caused instability.
+    pub fn wait_screen_stable_in_region(
+        &self,
+        region: Option<Rect>,
+        timeout_ms: u64,
+        stable_ms: u64,
+        poll_ms: u64,
+        min_ssim: f64,
+    ) -> Result<StableWaitReport, TalonError> {
         let timeout = Duration::from_millis(timeout_ms);
         let required_stable = Duration::from_millis(stable_ms);
         let poll = Duration::from_millis(poll_ms.max(1));
 
         let start = Instant::now();
-        let mut prev = self.driver.capture_screen(None)?;
+        let mut prev = self.driver.capture_screen(region)?;
         let mut stable_since: Option<Instant> = None;
         let mut last_diff: Option<FrameDiff> = None;
+        let mut reset_count: u32 = 0;
+        let mut max_consecutive_stable_ms: u64 = 0;
+        let mut last_unstable_rect: Option<Rect> = None;
 
         loop {
             let elapsed = start.elapsed();
@@ -393,17 +447,43 @@ impl DesktopController {
                 thread::sleep(sleep_dur);
             }
 
-            let curr = self.driver.capture_screen(None)?;
+            let curr = self.driver.capture_screen(region)?;
             let diff = frame_diff(&prev, &curr, 4)?;
             last_diff = Some(diff);
 
             if diff.ssim >= min_ssim && diff.changed_ratio <= STABLE_MAX_CHANGED_RATIO {
                 let since = *stable_since.get_or_insert_with(Instant::now);
+                let run_ms = since.elapsed().as_millis() as u64;
+                if run_ms > max_consecutive_stable_ms {
+                    max_consecutive_stable_ms = run_ms;
+                }
                 if since.elapsed() >= required_stable {
-                    return Ok(diff);
+                    return Ok(StableWaitReport {
+                        diff,
+                        reset_count,
+                        max_consecutive_stable_ms,
+                        last_unstable_rect,
+                        region,
+                    });
                 }
             } else {
-                stable_since = None;
+                if let Some(since) = stable_since.take() {
+                    let run_ms = since.elapsed().as_millis() as u64;
+                    if run_ms > max_consecutive_stable_ms {
+                        max_consecutive_stable_ms = run_ms;
+                    }
+                    reset_count = reset_count.saturating_add(1);
+                } else {
+                    reset_count = reset_count.saturating_add(1);
+                }
+                if diff.diff_rect.w > 0 && diff.diff_rect.h > 0 {
+                    let mut r = diff.diff_rect;
+                    if let Some(reg) = region {
+                        r.x += reg.x.max(0);
+                        r.y += reg.y.max(0);
+                    }
+                    last_unstable_rect = Some(r);
+                }
             }
 
             prev = curr;
@@ -412,10 +492,22 @@ impl DesktopController {
             }
         }
 
+        let rect_str = match last_unstable_rect {
+            Some(r) => format!("({},{},{}x{})", r.x, r.y, r.w, r.h),
+            None => "none".to_string(),
+        };
         let summary = match last_diff {
             Some(d) => format!(
-                "last ssim={:.4} (need >= {:.4}), changed_ratio={:.5} (need <= {:.3})",
-                d.ssim, min_ssim, d.changed_ratio, STABLE_MAX_CHANGED_RATIO
+                "last ssim={:.4} (need >= {:.4}), changed_ratio={:.5} (need <= {:.3}), \
+                 reset_count={}, max_consecutive_stable_ms={}ms (need {}ms), last_diff_rect={}",
+                d.ssim,
+                min_ssim,
+                d.changed_ratio,
+                STABLE_MAX_CHANGED_RATIO,
+                reset_count,
+                max_consecutive_stable_ms,
+                stable_ms,
+                rect_str
             ),
             None => "no diff computed".to_string(),
         };
@@ -436,6 +528,16 @@ impl DesktopController {
         &self,
         include_som_png: bool,
         max_width: Option<u32>,
+    ) -> Result<InspectSnapshot, TalonError> {
+        self.hybrid_inspect_with_options(include_som_png, max_width, true)
+    }
+
+    /// Hybrid desktop inspection with optional control over C11 vision box fusion.
+    pub fn hybrid_inspect_with_options(
+        &self,
+        include_som_png: bool,
+        max_width: Option<u32>,
+        include_vision_boxes: bool,
     ) -> Result<InspectSnapshot, TalonError> {
         let captured_at_ms = now_unix_ms();
         let frame = self.driver.capture_screen(None)?;
@@ -471,7 +573,11 @@ impl DesktopController {
         }
 
         // 2. Run C11 vision UI box detector and IoU-fuse ungrounded visual boxes.
-        let vision_boxes = detect_ui_boxes(&frame, 96)?;
+        let vision_boxes = if include_vision_boxes {
+            detect_ui_boxes(&frame, 96)?
+        } else {
+            Vec::new()
+        };
         let mut vision_fused_count: usize = 0;
 
         for vb in vision_boxes {
@@ -482,9 +588,19 @@ impl DesktopController {
                 continue;
             }
 
-            let overlaps_som = som_boxes
-                .iter()
-                .any(|existing| existing.bounds.iou(&vb.bounds) >= HYBRID_IOU_DEDUP_THRESHOLD);
+            let vb_area = vb.bounds.area().max(1) as f64;
+            let overlaps_som = som_boxes.iter().any(|existing| {
+                if existing.bounds.iou(&vb.bounds) >= HYBRID_IOU_DEDUP_THRESHOLD {
+                    return true;
+                }
+                // Also suppress unlabeled `vision_text_line_*` fragments that sit substantially
+                // inside an already-named accessibility widget (prevents bloat in dense web pages).
+                if let Some(inter) = existing.bounds.intersection(&vb.bounds) {
+                    (inter.area() as f64) / vb_area >= 0.45
+                } else {
+                    false
+                }
+            });
             if overlaps_som {
                 continue;
             }
@@ -566,6 +682,15 @@ impl DesktopController {
             (None, screen_width, screen_height)
         };
 
+        let screen_thumb = if frame.width > 0 && frame.height > 0 {
+            let tw = frame.width.min(320).max(1);
+            let th = (((frame.height as u64) * (tw as u64)) / (frame.width as u64).max(1))
+                .max(1) as u32;
+            resize_rgba(&frame, tw, th).ok()
+        } else {
+            None
+        };
+
         Ok(InspectSnapshot {
             backend: self.driver.backend_name().to_string(),
             screen_width,
@@ -578,6 +703,7 @@ impl DesktopController {
             a11y_node_count,
             vision_fused_count,
             frame_sha256,
+            screen_thumb,
             som_png,
             image_width,
             image_height,

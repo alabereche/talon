@@ -7,7 +7,7 @@
 ## Key Highlights
 
 - **Zero External Crate Dependencies**: Compiles 100% offline with pure Rust `std` + optional native C11 acceleration.
-- **25 Computer-Use MCP Tools**: Hybrid visual + accessibility inspection (`Set-of-Mark`), zero-screenshot semantic targeting (`click_element`, `wait_for_element`), Skydive-style non-intrusive Win32 visual target highlight overlay, snappy Fitts's Law `180Hz` mouse motion, smart hybrid bilingual Unicode typing (**Arabic + English**), single-round-trip multi-step batching (`action_sequence`), window management, clipboard, guarded shell execution, voice intent compilation, and tamper-evident audit verification.
+- **26 Computer-Use MCP Tools**: Hybrid visual + accessibility inspection (`Set-of-Mark` with `snapshot_id` pinning), zero-screenshot semantic targeting (`click_element`, `wait_for_element`), graceful window closing (`window_close` via `WM_CLOSE`), Skydive-style non-intrusive hollow-border Win32 highlight overlay, snappy Fitts's Law `180Hz` mouse motion with WinUI 3 hold pacing, smart hybrid bilingual Unicode typing (**Arabic + English**) with focus-editability feedback, Windows Registry `App Paths` + direct safe URL launching (`app_launch`), single-round-trip multi-step batching (`action_sequence`), window-scoped `wait_screen_stable`, clipboard, guarded shell execution, voice intent compilation, and tamper-evident audit verification.
 - **5-Layer Senior Safety Firewall**:
   1. **Human Takeover Kill-Switch**: Halts automation immediately on physical mouse displacement, panic corner, or vocal stop (`توقف` / `stop`).
   2. **Focus-Lock**: Locks mutating UI actions to a verified target window (ID/PID/class/title) to stop focus-stealing popups.
@@ -106,12 +106,12 @@ On Windows, you can also run `scripts\install-antigravity-mcp.ps1` (it backs up 
 
 ---
 
-## 25 MCP Tools
+## 26 MCP Tools
 
-- **Vision & Inspection**: `desktop_inspect`, `screen_capture`, `wait_screen_stable`, `find_template`
-- **Mouse & Keyboard**: `mouse_move`, `mouse_click`, `mouse_drag`, `mouse_scroll`, `keyboard_type`, `keyboard_hotkey`
-- **High-Speed Semantic & Batching**: `click_element`, `wait_for_element`, `action_sequence` (zero-screenshot UIA targeting, conditional local waits, visual highlight overlay, and up to 32 guarded steps in one MCP round-trip)
-- **Window & Desktop**: `window_list`, `window_focus`, `window_lock`, `clipboard_get`, `clipboard_set`, `app_launch`
+- **Vision & Inspection**: `desktop_inspect` (returns `snapshot_id`, `scale_x`/`scale_y`), `screen_capture` (returns `native_width`/`native_height`/`scale_x`/`scale_y`), `wait_screen_stable` (supports `window_id` & `region` scoping + diagnostics), `find_template`
+- **Mouse & Keyboard**: `mouse_move`, `mouse_click` (`snapshot_id` staleness protection), `mouse_drag`, `mouse_scroll`, `keyboard_type` (`focused_editable` + `target_role` reporting), `keyboard_hotkey`
+- **High-Speed Semantic & Batching**: `click_element`, `wait_for_element`, `action_sequence` (zero-screenshot UIA targeting, conditional local waits, hollow-border visual highlight overlay, and up to 32 guarded steps in one MCP round-trip)
+- **Window & Desktop**: `window_list`, `window_focus`, `window_close` (graceful `WM_CLOSE`), `window_lock`, `clipboard_get`, `clipboard_set`, `app_launch` (Windows `App Paths` + direct safe URL/URI launch)
 - **Shell & Voice**: `shell_exec`, `voice_command`
 - **Safety & Audit**: `safety_status`, `safety_confirm`, `kill_switch`, `audit_verify`
 

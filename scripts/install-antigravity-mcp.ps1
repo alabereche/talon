@@ -92,4 +92,4 @@ if ($ruleInstalledPath) {
     Write-Host "  Rule   : $ruleInstalledPath" -ForegroundColor White
 }
 Write-Host ""
-Write-Host "Restart Antigravity (or reload 'talon' in MCP Servers) to activate all 25 TALON tools." -ForegroundColor Cyan
+Write-Host "Restart Antigravity (or reload 'talon' in MCP Servers) to activate all 26 TALON tools." -ForegroundColor Cyan

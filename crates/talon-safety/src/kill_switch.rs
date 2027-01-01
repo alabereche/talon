@@ -19,6 +19,16 @@ pub const DEFAULT_TAKEOVER_THRESHOLD_PX: f64 = 28.0;
 /// Default corner panic-zone radius around `(0, 0)` in pixels.
 pub const DEFAULT_PANIC_CORNER_RADIUS_PX: i32 = 2;
 
+/// Default agent inactivity gap (in milliseconds) after which the expected cursor position
+/// silently re-syncs to the live OS cursor before starting a new turn.
+///
+/// While actively automating (gap <= `idle_rearm_ms`, e.g. mid-flight Bezier steps or
+/// back-to-back tool calls), any physical cursor displacement > `threshold_px` trips the
+/// Human Takeover Kill-Switch instantaneously. Between separate user turns (gap > 5 s),
+/// natural human mouse movement no longer causes a false kill-switch trip. Set to `0` for
+/// permanent strict latching across arbitrarily long idle periods.
+pub const DEFAULT_IDLE_REARM_MS: u64 = 5_000;
+
 /// Classification of what triggered the emergency kill-switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TripKind {
@@ -87,6 +97,7 @@ struct KillSwitchInner {
     last_agent_pos: Option<Point>,
     last_agent_move_ms: u64,
     threshold_px: f64,
+    idle_rearm_ms: u64,
     panic_corner_enabled: bool,
     panic_corner_radius_px: i32,
     last_event: Option<TakeoverEvent>,
@@ -126,6 +137,7 @@ impl KillSwitch {
                 last_agent_pos: None,
                 last_agent_move_ms: 0,
                 threshold_px: clamped,
+                idle_rearm_ms: DEFAULT_IDLE_REARM_MS,
                 panic_corner_enabled: true,
                 panic_corner_radius_px: DEFAULT_PANIC_CORNER_RADIUS_PX,
                 last_event: None,
@@ -156,6 +168,19 @@ impl KillSwitch {
     pub fn threshold_px(&self) -> f64 {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.threshold_px
+    }
+
+    /// Configures the idle gap (in ms) after which expected cursor position re-syncs between
+    /// separate turns (`0` disables idle re-arm and enforces strict displacement across idle gaps).
+    pub fn set_idle_rearm_ms(&self, idle_rearm_ms: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.idle_rearm_ms = idle_rearm_ms;
+    }
+
+    /// Returns the active idle re-arm window in milliseconds.
+    pub fn idle_rearm_ms(&self) -> u64 {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.idle_rearm_ms
     }
 
     /// Enables or disables the top-left `(0, 0)` panic-corner trigger.
@@ -251,6 +276,17 @@ impl KillSwitch {
         }
 
         if let Some(expected) = inner.last_agent_pos {
+            let idle_gap_ms = now_ms.saturating_sub(inner.last_agent_move_ms);
+            if inner.idle_rearm_ms > 0
+                && inner.last_agent_move_ms > 0
+                && idle_gap_ms > inner.idle_rearm_ms
+            {
+                // Agent was idle between separate turns: resync baseline cleanly instead of
+                // falsely tripping on natural human cursor movement while the user was chatting.
+                inner.last_agent_pos = Some(actual_cursor);
+                inner.last_agent_move_ms = now_ms;
+                return None;
+            }
             let dist = expected.distance_to(actual_cursor);
             if dist > inner.threshold_px {
                 let event = TakeoverEvent {
@@ -344,6 +380,7 @@ impl KillSwitch {
             ("tripped", JsonValue::from(self.is_tripped())),
             ("trip_count", JsonValue::from(self.trip_count())),
             ("threshold_px", JsonValue::from(inner.threshold_px)),
+            ("idle_rearm_ms", JsonValue::from(inner.idle_rearm_ms)),
             (
                 "panic_corner_enabled",
                 JsonValue::from(inner.panic_corner_enabled),

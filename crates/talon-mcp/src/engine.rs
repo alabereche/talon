@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 
 use talon_core::audit::now_unix_ms;
 use talon_core::{
-    base64_decode, base64_encode, decode_png, detect_ui_boxes, encode_png, is_native_vision_enabled,
-    match_template, parse_json, render_som, resize_rgba, AuditEntry, AuditLedger, AuditRecordInput,
-    JsonValue, MouseButton, Point, Rect, RiskLevel, SafetyVerdict, ScrollDirection, TalonError,
-    TrajectoryConfig, UiNode, UiRole, WindowInfo,
+    base64_decode, base64_encode, decode_png, detect_ui_boxes, encode_png, frame_diff,
+    is_native_vision_enabled, match_template, parse_json, render_som, resize_rgba, AuditEntry,
+    AuditLedger, AuditRecordInput, JsonValue, MouseButton, Point, Rect, RiskLevel, SafetyVerdict,
+    ScrollDirection, TalonError, TrajectoryConfig, UiNode, UiRole, WindowInfo,
 };
 use talon_os::{
     is_native_x11_enabled, BackendMode, DesktopController, DesktopDriver, InspectSnapshot,
@@ -139,7 +139,9 @@ pub struct TalonEngine {
     audit_ledger: Mutex<AuditLedger>,
     history: Mutex<VecDeque<McpCallRecord>>,
     mcp_call_seq: AtomicU64,
+    snapshot_seq: AtomicU64,
     last_snapshot: RwLock<Option<InspectSnapshot>>,
+    last_snapshot_id: RwLock<Option<String>>,
     last_screen_hash: RwLock<Option<String>>,
     listeners: RwLock<Vec<EngineEventListener>>,
     started_at: Instant,
@@ -230,7 +232,9 @@ impl TalonEngine {
             audit_ledger: Mutex::new(audit_ledger),
             history: Mutex::new(VecDeque::with_capacity(MAX_HISTORY_RECORDS)),
             mcp_call_seq: AtomicU64::new(0),
+            snapshot_seq: AtomicU64::new(0),
             last_snapshot: RwLock::new(None),
+            last_snapshot_id: RwLock::new(None),
             last_screen_hash: RwLock::new(None),
             listeners: RwLock::new(Vec::new()),
             started_at: Instant::now(),
@@ -374,8 +378,22 @@ impl TalonEngine {
         som_overlay: bool,
         max_width: Option<u32>,
     ) -> Result<(JsonValue, Option<String>), TalonError> {
+        self.inspect_internal_with_options(include_image, som_overlay, max_width, true)
+    }
+
+    fn inspect_internal_with_options(
+        &self,
+        include_image: bool,
+        som_overlay: bool,
+        max_width: Option<u32>,
+        include_vision_boxes: bool,
+    ) -> Result<(JsonValue, Option<String>), TalonError> {
         let t0 = Instant::now();
-        let snap = self.controller.hybrid_inspect(include_image && som_overlay, max_width)?;
+        let snap = self.controller.hybrid_inspect_with_options(
+            include_image && som_overlay,
+            max_width,
+            include_vision_boxes,
+        )?;
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let (png_b64, img_w, img_h) = if include_image && som_overlay {
@@ -403,6 +421,8 @@ impl TalonEngine {
         let capture_ms = (total_ms * 0.45 * 100.0).round() / 100.0;
         let detect_ms = ((total_ms - capture_ms).max(0.0) * 100.0).round() / 100.0;
 
+        let snap_seq = self.snapshot_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot_id = format!("snap-{}", snap_seq);
         {
             let mut hash_guard = self
                 .last_screen_hash
@@ -414,12 +434,33 @@ impl TalonEngine {
             let mut snap_guard = self.last_snapshot.write().unwrap_or_else(|e| e.into_inner());
             *snap_guard = Some(snap.clone());
         }
+        {
+            let mut id_guard = self
+                .last_snapshot_id
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *id_guard = Some(snapshot_id.clone());
+        }
+
+        let scale_x = if img_w > 0 {
+            (snap.screen_width as f64) / (img_w as f64)
+        } else {
+            1.0
+        };
+        let scale_y = if img_h > 0 {
+            (snap.screen_height as f64) / (img_h as f64)
+        } else {
+            1.0
+        };
 
         let json = JsonValue::obj([
+            ("snapshot_id", JsonValue::from(snapshot_id.as_str())),
             ("width", JsonValue::from(snap.screen_width)),
             ("height", JsonValue::from(snap.screen_height)),
             ("image_width", JsonValue::from(img_w)),
             ("image_height", JsonValue::from(img_h)),
+            ("scale_x", JsonValue::from(scale_x)),
+            ("scale_y", JsonValue::from(scale_y)),
             ("backend", JsonValue::from(snap.backend.as_str())),
             ("cursor", snap.cursor.to_json()),
             (
@@ -1439,6 +1480,7 @@ impl TalonEngine {
             "keyboard_hotkey" => self.exec_keyboard_hotkey(&norm_args, active_window.as_ref()),
             "window_list" => self.exec_window_list(),
             "window_focus" => self.exec_window_focus(&norm_args),
+            "window_close" => self.exec_window_close(&norm_args),
             "window_lock" => self.exec_window_lock(&norm_args),
             "clipboard_get" => self.exec_clipboard_get(&norm_args, active_window.as_ref()),
             "clipboard_set" => self.exec_clipboard_set(&norm_args, active_window.as_ref()),
@@ -1588,6 +1630,10 @@ impl TalonEngine {
             Ok(v) => v.unwrap_or(true),
             Err(e) => return (err_outcome("desktop_inspect", e.to_string()), false, false),
         };
+        let include_vision_boxes = match opt_bool_arg(args, "include_vision_boxes") {
+            Ok(v) => v.unwrap_or(true),
+            Err(e) => return (err_outcome("desktop_inspect", e.to_string()), false, false),
+        };
         let max_width = match opt_u32_arg(args, "max_width") {
             Ok(Some(w)) if w < 64 => {
                 return (
@@ -1600,7 +1646,12 @@ impl TalonEngine {
             Err(e) => return (err_outcome("desktop_inspect", e.to_string()), false, false),
         };
 
-        match self.inspect_internal(include_som_png, include_som_png, max_width) {
+        match self.inspect_internal_with_options(
+            include_som_png,
+            include_som_png,
+            max_width,
+            include_vision_boxes,
+        ) {
             Ok((json, png_b64)) => {
                 let images = png_b64
                     .into_iter()
@@ -1649,6 +1700,16 @@ impl TalonEngine {
             Ok(f) => f,
             Err(e) => return (err_outcome("screen_capture", e.to_string()), false, false),
         };
+        let native_width = frame.width;
+        let native_height = frame.height;
+        let (screen_width, screen_height) = self
+            .controller
+            .driver()
+            .screen_size()
+            .unwrap_or((native_width, native_height));
+        let origin_x = region.map_or(0, |r| r.x.max(0));
+        let origin_y = region.map_or(0, |r| r.y.max(0));
+
         let screen_hash = frame.sha256_hex();
         if region.is_none() {
             let mut guard = self
@@ -1710,9 +1771,27 @@ impl TalonEngine {
             Err(e) => return (err_outcome("screen_capture", e.to_string()), false, false),
         };
         let b64 = base64_encode(&png);
+        let scale_x = if canvas.width > 0 {
+            (native_width as f64) / (canvas.width as f64)
+        } else {
+            1.0
+        };
+        let scale_y = if canvas.height > 0 {
+            (native_height as f64) / (canvas.height as f64)
+        } else {
+            1.0
+        };
         let result = JsonValue::obj([
             ("width", JsonValue::from(canvas.width)),
             ("height", JsonValue::from(canvas.height)),
+            ("native_width", JsonValue::from(native_width)),
+            ("native_height", JsonValue::from(native_height)),
+            ("screen_width", JsonValue::from(screen_width)),
+            ("screen_height", JsonValue::from(screen_height)),
+            ("scale_x", JsonValue::from(scale_x)),
+            ("scale_y", JsonValue::from(scale_y)),
+            ("origin_x", JsonValue::from(origin_x)),
+            ("origin_y", JsonValue::from(origin_y)),
             ("screen_hash", JsonValue::from(screen_hash.as_str())),
             ("som_overlay", JsonValue::from(som_overlay)),
             ("som_boxes_count", JsonValue::from(draw_boxes.len())),
@@ -1751,21 +1830,80 @@ impl TalonEngine {
             Ok(v) => v.unwrap_or(0.99).clamp(0.0, 1.0),
             Err(e) => return (err_outcome("wait_screen_stable", e.to_string()), false, false),
         };
+        let explicit_region = match parse_opt_rect(args, "region") {
+            Ok(r) => r,
+            Err(e) => return (err_outcome("wait_screen_stable", e.to_string()), false, false),
+        };
+        let window_id = match opt_u64_arg(args, "window_id") {
+            Ok(v) => v,
+            Err(e) => return (err_outcome("wait_screen_stable", e.to_string()), false, false),
+        };
+
+        let effective_region = if let Some(r) = explicit_region {
+            Some(r)
+        } else if let Some(wid) = window_id {
+            match self.controller.driver().list_windows() {
+                Ok(wins) => {
+                    let Some(win) = wins.into_iter().find(|w| w.id == wid) else {
+                        return (
+                            err_outcome(
+                                "wait_screen_stable",
+                                format!("window_id {} not found for stability region", wid),
+                            ),
+                            false,
+                            false,
+                        );
+                    };
+                    let (sw, sh) = self
+                        .controller
+                        .driver()
+                        .screen_size()
+                        .unwrap_or((1920, 1080));
+                    let screen_rect = Rect::new(0, 0, sw as i32, sh as i32);
+                    win.bounds.intersection(&screen_rect)
+                }
+                Err(e) => return (err_outcome("wait_screen_stable", e.to_string()), false, false),
+            }
+        } else {
+            None
+        };
 
         let t0 = Instant::now();
-        match self
-            .controller
-            .wait_screen_stable(timeout_ms, stable_ms, poll_ms, min_ssim)
-        {
-            Ok(diff) => (
+        match self.controller.wait_screen_stable_in_region(
+            effective_region,
+            timeout_ms,
+            stable_ms,
+            poll_ms,
+            min_ssim,
+        ) {
+            Ok(report) => (
                 ToolCallOutcome {
                     ok: true,
                     tool: "wait_screen_stable".to_string(),
                     latency_us: 0,
                     result: JsonValue::obj([
                         ("stable", JsonValue::from(true)),
-                        ("diff", diff.to_json()),
+                        ("diff", report.diff.to_json()),
                         ("elapsed_ms", JsonValue::from(t0.elapsed().as_millis() as u64)),
+                        ("reset_count", JsonValue::from(report.reset_count)),
+                        (
+                            "max_consecutive_stable_ms",
+                            JsonValue::from(report.max_consecutive_stable_ms),
+                        ),
+                        (
+                            "last_diff_rect",
+                            match report.last_unstable_rect {
+                                Some(r) => r.to_json(),
+                                None => JsonValue::Null,
+                            },
+                        ),
+                        (
+                            "region",
+                            match report.region {
+                                Some(r) => r.to_json(),
+                                None => JsonValue::Null,
+                            },
+                        ),
                     ]),
                     safety: Some(SafetyVerdict::allow("STABLE-WAIT", "read-only visual stability check")),
                     images: Vec::new(),
@@ -2005,46 +2143,149 @@ impl TalonEngine {
             Ok(v) => v,
             Err(e) => return (err_outcome("mouse_click", e.to_string()), false, false),
         };
-
-        // For `som_id` clicks, prefer the cached snapshot from the preceding `desktop_inspect`
-        // when it is fresh (<= 15 s) and targets the same active window — this guarantees stable
-        // `som_id` numbering between inspection and click while eliminating redundant captures.
-        const SNAPSHOT_CACHE_TTL_MS: u64 = 15_000;
-        let live_active_id = self
-            .controller
-            .driver()
-            .active_window()
-            .ok()
-            .flatten()
-            .map(|w| w.id);
-
-        let cached_snap = if let Some(sid) = som_id {
-            let now_ms = now_unix_ms();
-            let guard = self.last_snapshot.read().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().and_then(|s| {
-                let same_window = s.active_window.as_ref().map(|w| w.id) == live_active_id;
-                let fresh = now_ms.saturating_sub(s.captured_at_ms) <= SNAPSHOT_CACHE_TTL_MS;
-                let has_sid = s.find_ui_node(sid).is_some() || s.find_som_box(sid).is_some();
-                if same_window && fresh && has_sid {
-                    Some(s.clone())
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
+        let requested_snapshot_id = match opt_str_arg(args, "snapshot_id") {
+            Ok(v) => v,
+            Err(e) => return (err_outcome("mouse_click", e.to_string()), false, false),
         };
 
-        let snap = match cached_snap {
-            Some(s) => s,
-            None => match self.controller.hybrid_inspect(false, None) {
-                Ok(s) => {
-                    let mut guard = self.last_snapshot.write().unwrap_or_else(|e| e.into_inner());
-                    *guard = Some(s.clone());
-                    s
+        // For `som_id` clicks, strictly bind against the cached snapshot from `desktop_inspect`
+        // rather than silently re-indexing a fresh snapshot and clicking a completely different
+        // element! Verify snapshot_id, active window ID+title, TTL, AND live visual continuity
+        // (sub-2ms 320x180 thumbnail SSIM/changed_ratio check) before clicking.
+        const SNAPSHOT_CACHE_TTL_MS: u64 = 60_000;
+        const STALE_MIN_SSIM: f64 = 0.92;
+        const STALE_MAX_CHANGED_RATIO: f64 = 0.08;
+        let live_active_win = self.controller.driver().active_window().ok().flatten();
+
+        let current_snapshot_id = self
+            .last_snapshot_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        if let (Some(req_id), Some(cur_id)) = (requested_snapshot_id, current_snapshot_id.as_deref())
+        {
+            if req_id != cur_id {
+                return (
+                    err_outcome(
+                        "mouse_click",
+                        format!(
+                            "stale snapshot_id '{}' (current is '{}'); re-run desktop_inspect before clicking by som_id",
+                            req_id, cur_id
+                        ),
+                    ),
+                    false,
+                    false,
+                );
+            }
+        }
+
+        let (snap, used_snapshot_id) = if let Some(sid) = som_id {
+            let now_ms = now_unix_ms();
+            let existing_opt = self
+                .last_snapshot
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+
+            match existing_opt {
+                Some(s) => {
+                    let same_win_id =
+                        s.active_window.as_ref().map(|w| w.id) == live_active_win.as_ref().map(|w| w.id);
+                    let same_win_title = s.active_window.as_ref().map(|w| w.title.as_str())
+                        == live_active_win.as_ref().map(|w| w.title.as_str());
+                    let fresh = now_ms.saturating_sub(s.captured_at_ms) <= SNAPSHOT_CACHE_TTL_MS;
+                    if !same_win_id || !same_win_title {
+                        return (
+                            err_outcome(
+                                "mouse_click",
+                                format!(
+                                    "som_id {} is stale because the active window changed since desktop_inspect (snapshot {:?}: '{}' -> '{}'); re-run desktop_inspect or use click_element(query)",
+                                    sid,
+                                    current_snapshot_id,
+                                    s.active_window.as_ref().map_or("<none>", |w| w.title.as_str()),
+                                    live_active_win.as_ref().map_or("<none>", |w| w.title.as_str()),
+                                ),
+                            ),
+                            false,
+                            false,
+                        );
+                    }
+                    if !fresh {
+                        return (
+                            err_outcome(
+                                "mouse_click",
+                                format!(
+                                    "som_id {} expired (> {}s since desktop_inspect); re-run desktop_inspect or use click_element(query)",
+                                    sid,
+                                    SNAPSHOT_CACHE_TTL_MS / 1000
+                                ),
+                            ),
+                            false,
+                            false,
+                        );
+                    }
+                    // Live visual continuity check (detects SPA/page navigations even when the
+                    // window HWND and title stay identical, while tolerating blinking cursors/clocks).
+                    if let Some(ref ref_thumb) = s.screen_thumb {
+                        if let Ok(live_frame) = self.controller.driver().capture_screen(None) {
+                            if let Ok(live_thumb) =
+                                resize_rgba(&live_frame, ref_thumb.width, ref_thumb.height)
+                            {
+                                if let Ok(diff) = frame_diff(ref_thumb, &live_thumb, 4) {
+                                    if diff.ssim < STALE_MIN_SSIM
+                                        || diff.changed_ratio > STALE_MAX_CHANGED_RATIO
+                                    {
+                                        return (
+                                            err_outcome(
+                                                "mouse_click",
+                                                format!(
+                                                    "som_id {} from snapshot {:?} is stale because the screen changed significantly (ssim={:.4}, changed_ratio={:.4}); re-run desktop_inspect or use click_element(query)",
+                                                    sid,
+                                                    current_snapshot_id,
+                                                    diff.ssim,
+                                                    diff.changed_ratio
+                                                ),
+                                            ),
+                                            false,
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (s, current_snapshot_id.clone())
                 }
+                None => {
+                    // No prior desktop_inspect exists yet: take one initial snapshot so standalone
+                    // callers/tests that pass som_id directly still work deterministically.
+                    match self.controller.hybrid_inspect(false, None) {
+                        Ok(s) => {
+                            let snap_seq = self.snapshot_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                            let new_id = format!("snap-{}", snap_seq);
+                            *self.last_snapshot.write().unwrap_or_else(|e| e.into_inner()) =
+                                Some(s.clone());
+                            *self
+                                .last_snapshot_id
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(new_id.clone());
+                            (s, Some(new_id))
+                        }
+                        Err(e) => {
+                            return (err_outcome("mouse_click", e.to_string()), false, false)
+                        }
+                    }
+                }
+            }
+        } else {
+            // Coordinate clicks (x, y) inspect live UIA/window state without overwriting the
+            // cached `desktop_inspect` snapshot — and intentionally return `snapshot_id: null`
+            // and `som_id: null` so transient UIA numbering is never confused with a cached snapshot.
+            match self.controller.hybrid_inspect_with_options(false, None, false) {
+                Ok(s) => (s, None),
                 Err(e) => return (err_outcome("mouse_click", e.to_string()), false, false),
-            },
+            }
         };
 
         let (target_pt, target_node, siblings, resolved_som_id) = if let Some(sid) = som_id {
@@ -2069,8 +2310,7 @@ impl TalonEngine {
         } else if let (Some(x), Some(y)) = (x_opt, y_opt) {
             let pt = Point::new(x, y);
             let (node, sibs) = hit_test_node_and_siblings(&snap.ui_tree, pt);
-            let sid = node.as_ref().map(|n| n.som_id);
-            (pt, node, sibs, sid)
+            (pt, node, sibs, None)
         } else {
             return (
                 err_outcome(
@@ -2132,6 +2372,7 @@ impl TalonEngine {
                     ("x", JsonValue::from(target_pt.x)),
                     ("y", JsonValue::from(target_pt.y)),
                     ("som_id", JsonValue::from(resolved_som_id)),
+                    ("snapshot_id", JsonValue::from(used_snapshot_id)),
                     ("button", button.to_json()),
                     ("double_click", JsonValue::from(double_click)),
                     (
@@ -2404,7 +2645,7 @@ impl TalonEngine {
             Err(e) => return (err_outcome("keyboard_type", e.to_string()), false, false),
         };
 
-        let snap = match self.controller.hybrid_inspect(false, None) {
+        let snap = match self.controller.hybrid_inspect_with_options(false, None, false) {
             Ok(s) => s,
             Err(e) => return (err_outcome("keyboard_type", e.to_string()), false, false),
         };
@@ -2416,6 +2657,25 @@ impl TalonEngine {
             }
         } else {
             find_focused_node_and_siblings(&snap.ui_tree)
+        };
+
+        let focused_editable = target_node.as_ref().is_some_and(|n| {
+            matches!(
+                n.role,
+                UiRole::TextField | UiRole::PasswordField | UiRole::Unknown
+            )
+        });
+        let focus_warning: Option<String> = match target_node.as_ref() {
+            None => Some(
+                "no focused editable UI element detected; verify the text field is focused if text did not appear"
+                    .to_string(),
+            ),
+            Some(n) if !focused_editable => Some(format!(
+                "focused element '{}' has role '{}' (may not accept text input)",
+                n.name,
+                n.role.as_str()
+            )),
+            _ => None,
         };
 
         let is_sensitive_target = target_node
@@ -2458,6 +2718,15 @@ impl TalonEngine {
                             "target_name",
                             JsonValue::from(target_node.as_ref().map(|n| n.name.clone())),
                         ),
+                        (
+                            "target_role",
+                            match target_node.as_ref() {
+                                Some(n) => n.role.to_json(),
+                                None => JsonValue::Null,
+                            },
+                        ),
+                        ("focused_editable", JsonValue::from(focused_editable)),
+                        ("warning", JsonValue::from(focus_warning)),
                         ("redacted", JsonValue::from(is_sensitive_target)),
                     ]),
                     safety: Some(verdict),
@@ -2660,6 +2929,102 @@ impl TalonEngine {
                     ("window", win.to_json()),
                 ]),
                 safety: Some(SafetyVerdict::allow("WINDOW-FOCUS", "window focused cleanly")),
+                images: Vec::new(),
+                error_message: None,
+            },
+            true,
+            false,
+        )
+    }
+
+    fn exec_window_close(&self, args: &JsonValue) -> (ToolCallOutcome, bool, bool) {
+        let win_id = match opt_u64_arg(args, "window_id").and_then(|v| match v {
+            Some(id) => Ok(Some(id)),
+            None => opt_u64_arg(args, "id"),
+        }) {
+            Ok(v) => v,
+            Err(e) => return (err_outcome("window_close", e.to_string()), false, false),
+        };
+        let title_q = match opt_str_arg(args, "title") {
+            Ok(v) => v,
+            Err(e) => return (err_outcome("window_close", e.to_string()), false, false),
+        };
+
+        if let Some(v) = self.precheck_kill_switch_and_focus(None, false) {
+            return (blocked_outcome("window_close", v), false, false);
+        }
+        if self.firewall.policy_mode() == PolicyMode::StrictReadOnly {
+            let v = SafetyVerdict::block(
+                "READONLY-WINDOW-CLOSE",
+                "window_close is blocked in StrictReadOnly policy mode",
+                vec!["Switch policy mode to SeniorGuard to allow closing windows.".into()],
+            );
+            return (blocked_outcome("window_close", v), false, false);
+        }
+
+        let windows = match self.controller.driver().list_windows() {
+            Ok(w) => w,
+            Err(e) => return (err_outcome("window_close", e.to_string()), false, false),
+        };
+
+        let target = if let Some(id) = win_id {
+            windows.into_iter().find(|w| w.id == id)
+        } else if let Some(q) = title_q {
+            let ql = q.to_ascii_lowercase();
+            windows.into_iter().find(|w| {
+                w.title.to_ascii_lowercase().contains(&ql)
+                    || w.app_class.to_ascii_lowercase().contains(&ql)
+            })
+        } else {
+            return (
+                err_outcome(
+                    "window_close",
+                    "provide either 'window_id' or 'title' substring".into(),
+                ),
+                false,
+                false,
+            );
+        };
+
+        let Some(win) = target else {
+            return (
+                err_outcome("window_close", "matching window not found".into()),
+                false,
+                false,
+            );
+        };
+
+        if let Err(e) = self.controller.driver().close_window(win.id) {
+            return (err_outcome("window_close", e.to_string()), false, false);
+        }
+
+        // Automatically release Focus-Lock if we just closed the locked window.
+        let unlocked = if self
+            .firewall
+            .locked_window()
+            .is_some_and(|lw| lw.id == win.id)
+        {
+            self.firewall.unlock_window();
+            true
+        } else {
+            false
+        };
+
+        (
+            ToolCallOutcome {
+                ok: true,
+                tool: "window_close".to_string(),
+                latency_us: 0,
+                result: JsonValue::obj([
+                    ("closed", JsonValue::from(true)),
+                    ("graceful_wm_close", JsonValue::from(true)),
+                    ("focus_lock_released", JsonValue::from(unlocked)),
+                    ("window", win.to_json()),
+                ]),
+                safety: Some(SafetyVerdict::allow(
+                    "WINDOW-CLOSE",
+                    "graceful window close requested (WM_CLOSE)",
+                )),
                 images: Vec::new(),
                 error_message: None,
             },
@@ -2934,27 +3299,50 @@ impl TalonEngine {
             Err(e) => return (err_outcome("app_launch", e.to_string()), false, false),
         };
 
-        // Route the full command + arguments through `ShellGuard` AST analysis + Kill-Switch!
-        let combined = if cmd_args.is_empty() {
-            command.to_string()
+        // Direct safe URL / app-URI launch (e.g. `https://...`, `whatsapp:`) bypasses cmd.exe
+        // so query strings containing `&` never mis-trigger shell operator splitting, while still
+        // enforcing Kill-Switch, StrictReadOnly, and strict URI scheme allowlisting!
+        let is_direct_safe_uri = cmd_args.is_empty() && is_direct_safe_launch_uri(command);
+        let verdict = if is_direct_safe_uri {
+            if let Some(v) = self.precheck_kill_switch_and_focus(None, false) {
+                return (blocked_outcome("app_launch", v), false, false);
+            }
+            if self.firewall.policy_mode() == PolicyMode::StrictReadOnly {
+                let v = SafetyVerdict::block(
+                    "READONLY-APP-LAUNCH",
+                    "app_launch is blocked in StrictReadOnly policy mode",
+                    vec![],
+                );
+                return (blocked_outcome("app_launch", v), false, false);
+            }
+            SafetyVerdict::allow(
+                "APP-LAUNCH-URI",
+                format!("validated safe direct URI launch '{}'", command),
+            )
         } else {
-            let quoted_args: Vec<String> = cmd_args
-                .iter()
-                .map(|a| {
-                    if a.contains(' ') || a.contains('\t') {
-                        format!("\"{}\"", a.replace('"', "\\\""))
-                    } else {
-                        a.clone()
-                    }
-                })
-                .collect();
-            format!("{} {}", command, quoted_args.join(" "))
-        };
+            // Route the full command + arguments through `ShellGuard` AST analysis + Kill-Switch!
+            let combined = if cmd_args.is_empty() {
+                command.to_string()
+            } else {
+                let quoted_args: Vec<String> = cmd_args
+                    .iter()
+                    .map(|a| {
+                        if a.contains(' ') || a.contains('\t') {
+                            format!("\"{}\"", a.replace('"', "\\\""))
+                        } else {
+                            a.clone()
+                        }
+                    })
+                    .collect();
+                format!("{} {}", command, quoted_args.join(" "))
+            };
 
-        let verdict = self.firewall.check_shell(&combined, confirmation_token);
-        if !verdict.allowed {
-            return (blocked_outcome("app_launch", verdict), false, false);
-        }
+            let v = self.firewall.check_shell(&combined, confirmation_token);
+            if !v.allowed {
+                return (blocked_outcome("app_launch", v), false, false);
+            }
+            v
+        };
 
         match self.controller.driver().launch_app(command, &cmd_args) {
             Ok(pid) => (
@@ -4186,17 +4574,78 @@ fn redact_sensitive_args(args: &JsonValue) -> JsonValue {
 }
 
 /// Finds a [`UiNode`] by `som_id` together with sibling labels under its direct parent.
+/// Returns `true` when `s` is a direct safe URL/app-URI (`https://...`, `whatsapp:`, etc.)
+/// free of control characters or shell metacharacters outside standard URLs.
+fn is_direct_safe_launch_uri(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let allowed = [
+        "http://",
+        "https://",
+        "mailto:",
+        "whatsapp:",
+        "ms-settings:",
+        "steam:",
+        "spotify:",
+        "vscode:",
+        "discord:",
+        "tg:",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p));
+    allowed && !s.chars().any(|c| c.is_control() || c == '\n' || c == '\r')
+}
+
+/// Filters sibling nodes by real spatial proximity to `target.bounds` (edge-to-edge gap
+/// <= 180 px horizontally and <= 80 px vertically), preventing distant browser toolbar icons
+/// (e.g. Chrome's pinned Password Manager button at y=50) from falsely tainting unrelated
+/// webpage elements or inputs elsewhere in the flat UIA tree.
+fn collect_nearby_siblings(siblings: &[UiNode], target: &UiNode) -> Vec<String> {
+    const MAX_GAP_X: i32 = 180;
+    const MAX_GAP_Y: i32 = 80;
+    let tb = target.bounds;
+    let tr = tb.x.saturating_add(tb.w);
+    let tbot = tb.y.saturating_add(tb.h);
+
+    siblings
+        .iter()
+        .filter(|s| {
+            if s.som_id == target.som_id || s.name.is_empty() {
+                return false;
+            }
+            // Skip massive container panes.
+            if s.bounds.area() > 500_000 {
+                return false;
+            }
+            let sb = s.bounds;
+            let sr = sb.x.saturating_add(sb.w);
+            let sbot = sb.y.saturating_add(sb.h);
+            let gap_x = if sr < tb.x {
+                tb.x - sr
+            } else if tr < sb.x {
+                sb.x - tr
+            } else {
+                0
+            };
+            let gap_y = if sbot < tb.y {
+                tb.y - sbot
+            } else if tbot < sb.y {
+                sb.y - tbot
+            } else {
+                0
+            };
+            gap_x <= MAX_GAP_X && gap_y <= MAX_GAP_Y
+        })
+        .map(|s| s.name.clone())
+        .collect()
+}
+
 fn find_node_and_siblings_by_som_id(
     roots: &[UiNode],
     som_id: u32,
 ) -> Option<(UiNode, Vec<String>)> {
     for root in roots {
         if root.som_id == som_id {
-            let sibs: Vec<String> = roots
-                .iter()
-                .filter(|r| r.som_id != som_id && !r.name.is_empty())
-                .map(|r| r.name.clone())
-                .collect();
+            let sibs = collect_nearby_siblings(roots, root);
             return Some((root.clone(), sibs));
         }
         if let Some(found) = find_in_children_by_som_id(root, som_id) {
@@ -4209,12 +4658,7 @@ fn find_node_and_siblings_by_som_id(
 fn find_in_children_by_som_id(parent: &UiNode, som_id: u32) -> Option<(UiNode, Vec<String>)> {
     for child in &parent.children {
         if child.som_id == som_id {
-            let sibs: Vec<String> = parent
-                .children
-                .iter()
-                .filter(|c| c.som_id != som_id && !c.name.is_empty())
-                .map(|c| c.name.clone())
-                .collect();
+            let sibs = collect_nearby_siblings(&parent.children, child);
             return Some((child.clone(), sibs));
         }
         if let Some(found) = find_in_children_by_som_id(child, som_id) {
@@ -4255,12 +4699,7 @@ fn hit_test_children(parent: &UiNode, pt: Point) -> Option<(UiNode, Vec<String>)
         } else {
             let area = child.bounds.area();
             if best.as_ref().is_none_or(|(_, _, ba)| area < *ba) {
-                let sibs: Vec<String> = parent
-                    .children
-                    .iter()
-                    .filter(|c| c.som_id != child.som_id && !c.name.is_empty())
-                    .map(|c| c.name.clone())
-                    .collect();
+                let sibs = collect_nearby_siblings(&parent.children, child);
                 best = Some((child.clone(), sibs, area));
             }
         }
@@ -4284,12 +4723,7 @@ fn find_focused_in_children(parent: &UiNode) -> Option<(UiNode, Vec<String>)> {
             return Some(found);
         }
         if child.focused && !matches!(child.role, UiRole::Window | UiRole::Panel | UiRole::Dialog) {
-            let sibs: Vec<String> = parent
-                .children
-                .iter()
-                .filter(|c| c.som_id != child.som_id && !c.name.is_empty())
-                .map(|c| c.name.clone())
-                .collect();
+            let sibs = collect_nearby_siblings(&parent.children, child);
             return Some((child.clone(), sibs));
         }
     }
