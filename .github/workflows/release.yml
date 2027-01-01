@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Bundle
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve release tag
+        id: tag
+        shell: pwsh
+        run: |
+          $t = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          "value=$t" >> $env:GITHUB_OUTPUT
+
+      - name: Build, test, and package Windows x64 distribution
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
+          $srcZip = Get-ChildItem .\dist\TALON-*-win64.zip | Select-Object -First 1
+          if (-not $srcZip) { throw "Expected dist\TALON-*-win64.zip not found" }
+          $outName = "TALON-${{ steps.tag.outputs.value }}-win64.zip"
+          $outPath = Join-Path (Resolve-Path .\dist) $outName
+          if ($srcZip.FullName -ne $outPath) {
+            Copy-Item -Force $srcZip.FullName $outPath
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 $outPath).Hash.ToLower()
+          "$hash  $outName" | Out-File -Encoding ascii ".\dist\SHA256SUMS-win64.txt"
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-win64
+          path: |
+            dist/TALON-${{ steps.tag.outputs.value }}-win64.zip
+            dist/SHA256SUMS-win64.txt
+
+  build-linux:
+    name: Build Linux x86_64 Binary
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and test release binary
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo build --release --bin talon
+          cargo test --workspace --release
+
+      - name: Package Linux tarball and checksum
+        run: |
+          TAG="${{ steps.tag.outputs.value }}"
+          STAGE="dist/TALON-${TAG}-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp target/release/talon "$STAGE/talon"
+          cp README.md assets/talon-operator-rule.md "$STAGE/"
+          tar -C dist -czf "dist/TALON-${TAG}-linux-x86_64.tar.gz" "TALON-${TAG}-linux-x86_64"
+          (cd dist && sha256sum "TALON-${TAG}-linux-x86_64.tar.gz" > SHA256SUMS-linux.txt)
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/TALON-${{ steps.tag.outputs.value }}-linux-x86_64.tar.gz
+            dist/SHA256SUMS-linux.txt
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS.txt
+        run: |
+          cat release-assets/SHA256SUMS-win64.txt release-assets/SHA256SUMS-linux.txt > release-assets/SHA256SUMS.txt
+          rm -f release-assets/SHA256SUMS-win64.txt release-assets/SHA256SUMS-linux.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.tag.outputs.value }}"
+          gh release create "$TAG" \
+            release-assets/* \
+            --title "TALON ${TAG}" \
+            --notes "### Quick Install (Windows x64)
+          \`\`\`powershell
+          irm https://raw.githubusercontent.com/alabereche/talon/main/scripts/install.ps1 | iex
+          \`\`\`
+
+          ### Assets
+          - \`TALON-${TAG}-win64.zip\` — Portable Windows x64 binary (MSVC C11 vision acceleration + MCP installer)
+          - \`TALON-${TAG}-linux-x86_64.tar.gz\` — Linux x86_64 binary
+          - \`SHA256SUMS.txt\` — SHA-256 verification checksums"

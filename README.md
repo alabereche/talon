@@ -1,100 +1,65 @@
-# TALON (`talon-mcp`) — Universal Computer-Use MCP Engine & Senior Safety Firewall
+# TALON (`talon-mcp`)
 
-**TALON** is a zero-external-dependency **Rust + C11** native Computer-Use Model Context Protocol (**MCP**) server and desktop automation engine engineered to give **Antigravity** (or any MCP client) **eyes, hands, ears, and senior-engineer safety discipline** on your machine — with **zero separate API billing** and **100% offline builds**.
-
----
-
-## Key Highlights
-
-- **Zero External Crate Dependencies**: Compiles 100% offline with pure Rust `std` + optional native C11 acceleration.
-- **26 Computer-Use MCP Tools**: Hybrid visual + accessibility inspection (`Set-of-Mark` with `snapshot_id` pinning), zero-screenshot semantic targeting (`click_element`, `wait_for_element`), graceful window closing (`window_close` via `WM_CLOSE`), Skydive-style non-intrusive hollow-border Win32 highlight overlay, snappy Fitts's Law `180Hz` mouse motion with WinUI 3 hold pacing, smart hybrid bilingual Unicode typing (**Arabic + English**) with focus-editability feedback, Windows Registry `App Paths` + direct safe URL launching (`app_launch`), single-round-trip multi-step batching (`action_sequence`), window-scoped `wait_screen_stable`, clipboard, guarded shell execution, voice intent compilation, and tamper-evident audit verification.
-- **5-Layer Senior Safety Firewall**:
-  1. **Human Takeover Kill-Switch**: Halts automation immediately on physical mouse displacement, panic corner, or vocal stop (`توقف` / `stop`).
-  2. **Focus-Lock**: Locks mutating UI actions to a verified target window (ID/PID/class/title) to stop focus-stealing popups.
-  3. **Deep Shell AST/Token Guard (`ShellGuard`)**: Blocks catastrophic commands across Linux & Windows (`rm -rf /`, `del`/`rmdir`/`Remove-Item -Recurse -Force`, `powershell -EncodedCommand`, `base64 | sh`, `diskpart`, `format`, fork bombs, path traversal).
-  4. **Bilingual UI Semantic Guard (Arabic + English)**: Intercepts destructive buttons, financial actions, password/secret fields, and PEM private key pastes.
-  5. **Cryptographic Confirmation Gate + SHA-256 Audit Ledger**: Single-use HMAC-SHA256 tokens (`safety_confirm`) and tamper-evident hash-chained JSONL logs (`talon audit verify`).
-- **Embedded Mission Control Studio**: Built-in HTTP/1.1 + WebSocket + MCP Streamable HTTP (`POST /mcp`) + SSE dashboard (`http://127.0.0.1:7788/`) with DNS-rebinding & loopback-only CORS protection.
-- **First-Class Windows x64 Support**: Direct Win32 FFI (`SendInput`, `BitBlt`, `GetDIBits`, `EnumWindows`, native zero-dep COM `IUIAutomation` element & Desktop icon discovery, 1 ms `winmm` high-resolution timer for silky 144–180Hz pointer motion, smart hybrid UTF-16 typing), UTF-8 nested `cmd.exe` shell execution, MSVC C11 vision acceleration, embedded multi-res `.ico`, and `PerMonitorV2` HiDPI manifest.
+TALON is a local Model Context Protocol (**MCP**) server and desktop automation engine written in **Rust + C11** with zero external crate dependencies. It gives MCP-compatible AI clients (Antigravity, Claude Desktop, Cursor, VS Code) structured screen inspection, mouse and keyboard control, window management, and guarded shell execution under a local safety firewall.
 
 ---
 
-## Architecture (7 Rust Crates + 2 Native C11 Libraries)
+## Quick Install (Windows x64)
 
-| Component | Path | Responsibility |
-|---|---|---|
-| **Native C11 Vision & PNG** | `native/talon_vision/` | Zero-`libm` 1280×720 SSIM/MAD frame-diff (~1.85 ms), Sobel + Union-Find UI box detector (~3.6 ms), 5×7 bitmap Set-of-Mark (`SoM`) renderer, coarse-to-fine NCC template matcher, bilinear/area resizer, pure-C11 LZ77/Huffman PNG encoder & RFC 1951 decoder (~134× compression). |
-| **Native C11 Linux X11** | `native/talon_x11/` | Direct `Xlib` + dynamic `libXtst.so.6` (`dlopen`) screen capture, mouse/keyboard synthesis, EWMH window control, and 32-slot LRU Unicode keycode pool for live Arabic + English typing. |
-| **`talon-core`** | `crates/talon-core/` | Zero-dep RFC 8259 JSON parser/serializer, FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA256, SHA-1 WebSocket handshake, Base64/Hex, minimum-jerk cubic Bezier trajectory planner, hash-chained `AuditLedger`, and C11 Vision FFI with pure-Rust fallback. |
-| **`talon-os`** | `crates/talon-os/` | Unified `DesktopDriver` & `DesktopController` across Windows Win32, Linux X11, macOS (`CoreGraphics`/`AXUIElement`), and an interactive 1280×720 Virtual Desktop simulator. |
-| **`talon-safety`** | `crates/talon-safety/` | 5-Layer Senior Safety Firewall (`ShellGuard`, bilingual `UiGuard`, `FocusLock`, `KillSwitch`, `ConfirmationGate`) with an adversarial test suite. |
-| **`talon-voice`** | `crates/talon-voice/` | Pure-Rust RIFF/WAVE codec, Radix-2 FFT, adaptive VAD, Berouti Spectral Subtraction denoiser, pluggable offline STT (`whisper-cli`/`vosk`), and Bilingual Arabic+English Voice-to-MCP Intent Compiler. |
-| **`talon-mcp`** | `crates/talon-mcp/` | MCP JSON-RPC 2.0 (`2024-11-05` & `2025-03-26`) protocol handler, 22 Computer-Use tools with image blocks, live `talon://` resources, and dual-framing stdio transport (NDJSON + `Content-Length`). |
-| **`talon-server`** | `crates/talon-server/` | Multi-threaded HTTP/1.1 + RFC 6455 WebSocket + MCP HTTP/SSE server embedding the **TALON Mission Control Studio** (`web/`). |
-| **`talon-cli`** | `crates/talon-cli/` | Single-binary CLI (`talon mcp`, `talon serve`, `talon demo`, `talon audit verify`, `talon init-mcp`, `talon bench`, `talon version`). |
-
----
-
-## Building & Running
-
-### Windows x64 (Automated Pipeline)
-
-Requires [Rust (MSVC toolchain)](https://win.rustup.rs/x86_64). Visual Studio Build Tools (`cl.exe`, `lib.exe`, `rc.exe`) are discovered automatically via `vswhere.exe` to enable native C11 acceleration, `.ico`, and `PerMonitorV2` manifest embedding (falls back cleanly to pure Rust if absent).
+### Option 1: One-Line PowerShell Install (No Rust Required)
 
 ```powershell
-# Build release binary, run full workspace test suite, demo, benchmarks, and package portable bundle
-.\build-windows.bat
-
-# Or invoke PowerShell directly (with optional Antigravity MCP auto-registration)
-powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1 -InstallMcp
+irm https://raw.githubusercontent.com/alabereche/talon/main/scripts/install.ps1 | iex
 ```
 
-Output bundle is generated in `dist\TALON-v0.1.0-win64\` (including `talon.exe`, `Start-Mission-Control.bat`, `Install-Antigravity-MCP.bat`, and `dist\TALON-v0.1.0-win64.zip`).
+This downloads the latest GitHub Release, verifies its SHA-256 checksum, extracts `talon.exe` to `%LOCALAPPDATA%\TALON` (no administrator privileges required), adds it to your user `PATH`, and registers it automatically if Antigravity is installed.
 
-### Linux / macOS / Manual Cargo Build
+### Option 2: Install Using Your AI Assistant
+
+Paste this into Antigravity, Claude Code, or Cursor:
+
+> Install TALON from `https://github.com/alabereche/talon` by running `irm https://raw.githubusercontent.com/alabereche/talon/main/scripts/install.ps1 | iex`, then verify `talon version` and confirm the `talon` MCP server is registered.
+
+### Option 3: Build From Source (Offline, Zero External Crates)
+
+Requires [Rust](https://rustup.rs/). On Windows, Visual Studio Build Tools (`cl.exe`, `lib.exe`, `rc.exe`) are detected automatically to enable native C11 vision acceleration; if absent, TALON compiles with its pure-Rust fallback.
+
+```powershell
+# Windows x64 (builds talon.exe, runs all 117 tests, and creates dist\TALON-v0.1.0-win64.zip)
+git clone https://github.com/alabereche/talon.git
+cd talon
+.\build-windows.bat
+
+# Optional: register in Antigravity MCP config
+powershell -ExecutionPolicy Bypass -File .\scripts\install-antigravity-mcp.ps1
+```
 
 ```bash
-# Build release binary (zero internet required)
+# Linux / macOS
+git clone https://github.com/alabereche/talon.git
+cd talon
 cargo build --release --bin talon
-
-# Run full workspace test suite (114 tests)
 cargo test --workspace --release
-
-# Start MCP stdio server
-./target/release/talon mcp --backend auto --policy senior
-
-# Launch Live Mission Control Studio UI + HTTP/SSE MCP + WebSocket
-./target/release/talon serve --host 127.0.0.1 --port 7788
-
-# Run autonomous safety, vision, bilingual & SHA-256 audit demo
-./target/release/talon demo --backend virtual
-
-# Run microbenchmarks
-./target/release/talon bench
-
-# Verify a SHA-256 JSONL audit log
-./target/release/talon audit verify path/to/talon_audit.jsonl
 ```
 
 ---
 
-## Connect to Antigravity (`mcp_config.json`)
+## MCP Client Configuration
 
-Register TALON in Antigravity's global MCP configuration (`~/.gemini/config/mcp_config.json`):
+After installing, add TALON to your MCP client's configuration file (replace the binary path if you installed elsewhere):
+
+### Antigravity (`~/.gemini/config/mcp_config.json`)
 
 ```json
 {
   "mcpServers": {
     "talon": {
-      "command": "C:\\path\\to\\talon.exe",
+      "command": "%LOCALAPPDATA%\\TALON\\talon.exe",
       "args": [
         "mcp",
-        "--backend",
-        "auto",
-        "--policy",
-        "senior",
-        "--audit-log",
-        "C:\\Users\\<YOU>\\.gemini\\config\\talon_audit.jsonl"
+        "--backend", "auto",
+        "--policy", "senior",
+        "--audit-log", "%USERPROFILE%\\.gemini\\config\\talon_audit.jsonl"
       ],
       "env": {}
     }
@@ -102,35 +67,92 @@ Register TALON in Antigravity's global MCP configuration (`~/.gemini/config/mcp_
 }
 ```
 
-On Windows, you can also run `scripts\install-antigravity-mcp.ps1` (it backs up your existing `mcp_config.json` and merges the `talon` entry safely).
+### Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`) / Cursor (`~/.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "talon": {
+      "command": "talon",
+      "args": ["mcp", "--backend", "auto", "--policy", "senior"]
+    }
+  }
+}
+```
+
+Restart your client (or reload MCP servers) to expose all 26 tools.
 
 ---
 
-## 26 MCP Tools
+## Capabilities & Safety Model
 
-- **Vision & Inspection**: `desktop_inspect` (returns `snapshot_id`, `scale_x`/`scale_y`), `screen_capture` (returns `native_width`/`native_height`/`scale_x`/`scale_y`), `wait_screen_stable` (supports `window_id` & `region` scoping + diagnostics), `find_template`
-- **Mouse & Keyboard**: `mouse_move`, `mouse_click` (`snapshot_id` + live visual staleness protection), `mouse_drag`, `mouse_scroll`, `keyboard_type` (zero-screenshot fast UIA focus check, `press_enter`/`press_tab`, `focused_editable` + `target_role` reporting, TSV spreadsheet paste), `keyboard_hotkey`
-- **High-Speed Semantic & Batching**: `click_element`, `wait_for_element`, `action_sequence` (zero-screenshot UIA targeting, conditional local waits, hollow-border visual highlight overlay, and up to 128 guarded steps in one MCP round-trip)
-- **Window & Desktop**: `window_list`, `window_focus`, `window_close` (graceful `WM_CLOSE`), `window_lock`, `clipboard_get`, `clipboard_set`, `app_launch` (Windows `App Paths` + direct safe URL/URI launch)
-- **Shell & Voice**: `shell_exec`, `voice_command`
-- **Safety & Audit**: `safety_status`, `safety_confirm`, `kill_switch`, `audit_verify`
+### 26 MCP Tools
+
+| Category | Tools | Notes |
+|---|---|---|
+| **Inspection & Wait** | `desktop_inspect`, `screen_capture`, `wait_screen_stable`, `find_template` | Returns `snapshot_id`, native dimensions, `scale_x`/`scale_y`, and `window_id`/`region`-scoped stability checks with `reset_count` and `last_diff_rect`. |
+| **Semantic & Batching** | `click_element`, `wait_for_element`, `action_sequence` | Fast OS Accessibility / Windows UI Automation lookup, non-intrusive hollow-border highlight overlay, and up to **128 guarded steps** in a single MCP round-trip. |
+| **Mouse & Keyboard** | `mouse_move`, `mouse_click`, `mouse_drag`, `mouse_scroll`, `keyboard_type`, `keyboard_hotkey` | Minimum-jerk Bezier motion with 1 ms Windows timer pacing, WinUI 3 click hold pacing, `snapshot_id` + live visual staleness checks, zero-screenshot UIA focus checks (`focused_editable`, `press_enter`, `press_tab`), and lossless UTF-16 Arabic + English typing. |
+| **Windows & Apps** | `window_list`, `window_focus`, `window_close`, `window_lock`, `app_launch`, `clipboard_get`, `clipboard_set` | Graceful `WM_CLOSE` closing, Windows Registry `App Paths` resolution (`chrome.exe`, `msedge.exe`), and direct `ShellExecuteW` launch for allowlisted URLs/protocols (`https://`, `whatsapp:`, `mailto:`) without `cmd.exe`. |
+| **Shell, Voice & Audit** | `shell_exec`, `voice_command`, `safety_status`, `safety_confirm`, `kill_switch`, `audit_verify` | AST-inspected shell execution, bilingual Arabic + English voice intent compiler, and SHA-256 hash-chained JSONL audit log verification. |
+
+### 5-Layer Safety Firewall
+
+1. **Human Takeover Kill-Switch**: Halts automation when physical mouse movement diverges by `> 28 px` during active motion (with automatic idle re-arm between separate user turns), enters the `(0, 0)` panic corner, or receives a vocal stop (`stop` / `توقف`).
+2. **Focus-Lock**: Optionally locks mutating actions to a specific window ID/PID/class/title to prevent acting on unexpected popups.
+3. **ShellGuard (AST/Token Analyzer)**: Blocks destructive shell patterns on Linux and Windows (`rm -rf /`, recursive `del`/`rmdir`/`Remove-Item`, `powershell -EncodedCommand`, `base64 | sh`, `diskpart`, `format`, fork bombs).
+4. **Bilingual UI Semantic Guard**: Gates password/secret fields, destructive confirmations, financial actions, and raw PEM private key pastes in English and Arabic, using spatial proximity filtering to avoid false positives from distant browser toolbar icons.
+5. **HMAC Confirmation Gate & Audit Ledger**: High-risk actions require a single-use HMAC-SHA256 confirmation token (`safety_confirm`), and every decision can be logged to a tamper-evident JSONL file verified with `talon audit verify <path>`.
 
 ---
 
-## Measured Windows x64 Benchmarks (`native_vision=true`)
+## Architecture
 
-| Subsystem | Measured Performance |
+| Component | Path | Role |
+|---|---|---|
+| **Native C11 Vision & PNG** | `native/talon_vision/` | Frame diff (SSIM/MAD), Sobel + Union-Find UI box detection, 5×7 bitmap Set-of-Mark renderer, NCC template matching, RGBA resizer, and LZ77/Huffman PNG encoder/decoder. |
+| **Native C11 Linux X11** | `native/talon_x11/` | Direct `Xlib` + `libXtst` screen capture, input synthesis, EWMH window control, and Unicode keycode pool. |
+| **`talon-core`** | `crates/talon-core/` | Zero-dep JSON parser/serializer, SHA-256, HMAC-SHA256, SHA-1, Base64/Hex, Bezier trajectory planner, hash-chained `AuditLedger`, and C11 Vision FFI with pure-Rust fallback. |
+| **`talon-os`** | `crates/talon-os/` | `DesktopDriver` implementations for Windows Win32 (`SendInput`, `BitBlt`, COM `IUIAutomation`, `App Paths`, `WM_CLOSE`), Linux X11, macOS, and a deterministic 1280×720 Virtual Desktop for testing. |
+| **`talon-safety`** | `crates/talon-safety/` | `SafetyFirewall`, `ShellGuard`, `UiGuard`, `FocusLock`, `KillSwitch`, and `ConfirmationGate`. |
+| **`talon-voice`** | `crates/talon-voice/` | RIFF/WAVE codec, Radix-2 FFT, VAD, spectral subtraction denoiser, optional local STT wrapper (`whisper-cli`/`vosk`), and bilingual intent compiler. |
+| **`talon-mcp`** | `crates/talon-mcp/` | MCP JSON-RPC 2.0 (`2024-11-05` & `2025-03-26`) server, 26 tools, `talon://` resources, and stdio transport. |
+| **`talon-server`** | `crates/talon-server/` | Embedded HTTP/1.1 + WebSocket + MCP HTTP/SSE Mission Control UI (`web/`), bound to loopback by default. |
+| **`talon-cli`** | `crates/talon-cli/` | Single binary (`mcp`, `serve`, `demo`, `audit`, `init-mcp`, `bench`, `version`). |
+
+---
+
+## CLI Usage
+
+```bash
+talon mcp --backend auto --policy senior          # Start MCP stdio server
+talon serve --host 127.0.0.1 --port 7788          # Start local Mission Control UI + HTTP/SSE MCP
+talon demo --backend virtual                      # Run self-contained safety & vision smoke test
+talon bench                                       # Run local microbenchmarks
+talon audit verify path/to/talon_audit.jsonl      # Verify SHA-256 audit log integrity
+talon version                                     # Show version and native C11 status
+```
+
+---
+
+## Measured Benchmarks (Windows x64, `native_vision=true`)
+
+Measured locally via `talon bench` on a 1280×720 RGBA frame:
+
+| Operation | Measured Result |
 |---|---|
-| `frame_diff` (1280×720) | ~1.85 ms |
-| `detect_ui_boxes` (1280×720) | ~3.6 ms |
-| `render_som` (1280×720) | ~0.65 ms |
-| `png_encode` (1280×720) | ~3.6 ms (~134× compression) |
-| `ShellGuard` AST Analyzer | ~6.8 µs/cmd (~147k cmds/sec) |
-| Bilingual Arabic/EN Voice Intent | ~7.0 µs/cmd |
-| SHA-256 Audit Ledger | ~260k appends/sec |
+| `frame_diff` (SSIM + MAD) | ~1.9 ms |
+| `detect_ui_boxes` | ~3.7 ms |
+| `render_som` | ~0.7 ms |
+| `encode_png` | ~3.6 ms (~134× compression on synthetic UI) |
+| `ShellGuard` AST analysis | ~6.7 µs/command (~150k cmds/s) |
+| `AuditLedger` SHA-256 append | 5,000 entries in ~18 ms (~280k/s); full verify in ~14 ms |
 
 ---
 
-## License
+## Security & Privacy
 
-MIT
+- Runs **100% locally**; TALON makes no outbound network requests and collects no telemetry.
+- Password field values are redacted before leaving the OS driver; PEM private key pastes are blocked.
+- The Mission Control HTTP/WebSocket server (`talon serve`) binds to `127.0.0.1` by default with loopback CORS and DNS-rebinding checks.
+- Every release artifact ships with a `SHA256SUMS.txt` file for integrity verification.
