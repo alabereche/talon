@@ -10,10 +10,11 @@ When executing desktop automation tasks via the `talon` MCP server:
    - When the user asks you to interact with a desktop app (e.g. drawing in Paint, browsing, clicking buttons, adjusting volume, typing), perform the actions genuinely using TALON's mouse and keyboard tools.
    - Do NOT silently substitute background scripts or generated files unless the user explicitly asks for a programmatic/scripted shortcut.
 
-3. **Fast Zero-Screenshot Targeting & Batching**
+3. **Fast Zero-Screenshot Targeting & Batching (Minimize Round-Trips)**
    - Prefer `click_element(query)` and `wait_for_element(query, click_when_found=true)` (native OS Accessibility / Windows UI Automation) over guessing coordinates from scaled screenshots.
-   - Use `action_sequence` to batch purely local sequences (focus + click + type + Enter) into a single round-trip.
-   - Wait for actual readiness (`wait_for_element` or `wait_screen_stable`) after page loads or app launches instead of blind short sleeps.
+   - Use `action_sequence` (up to 128 steps) to batch local sequences (focus + click + type + navigate, or entire tables/forms) into a single round-trip, and use `keyboard_type(press_enter=true)` / `keyboard_type(press_tab=true)` or TSV multi-cell text (`\t` / `\n`) for spreadsheets instead of dozens of single-cell calls.
+   - Use `window_close(window_id)` for graceful window closing and `app_launch` for apps or direct `https://` URLs without `cmd.exe`.
+   - Wait for actual readiness (`wait_for_element` or `wait_screen_stable(window_id=...)`) after page loads or app launches instead of blind short sleeps.
 
 4. **Browser Profiles & Multi-Window Awareness**
    - When the user asks to open a named browser account/profile (such as a Chrome profile), launch the browser (`--new-window`) and inspect its profile picker window rather than assuming it is a Desktop shortcut.

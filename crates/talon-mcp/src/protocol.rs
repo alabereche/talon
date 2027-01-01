@@ -346,7 +346,7 @@ impl McpServer {
             (
                 "instructions",
                 JsonValue::from(
-                    "TALON Senior Engineer Computer-Use MCP Server (25 tools): (1) Prefer click_element(query) and wait_for_element(query, click_when_found=true) over coordinate guessing, and batch local click/type/hotkey steps with action_sequence. (2) Honor authentic GUI execution — when asked to draw, browse, click, or type inside an app, perform real mouse/keyboard actions instead of substituting hidden scripts unless explicitly requested. (3) NEVER claim a task is complete until you verify every requested sub-goal via screen_capture, window_list, or wait_for_element; report any unfinished step honestly. (4) For browser profiles (e.g. Chrome profiles), launch the browser and check its profile picker rather than assuming a Desktop shortcut. (5) Proactively handle benign UX friction (Skip Ad / تخطي, dismiss 'Restore pages?' / 'Not now' / 'لا شكراً') while strictly honoring Focus-Lock, Human Takeover Kill-Switch, and Safety Firewall HMAC confirmations. Read resource `talon://operator/playbook` for the complete operator discipline.",
+                    "TALON Senior Engineer Computer-Use MCP Server (26 tools): (1) Prefer click_element(query) and wait_for_element(query, click_when_found=true) over coordinate guessing, batch multi-step click/type/hotkey workflows (including whole tables/forms, up to 128 steps) in a single action_sequence call, and use keyboard_type(press_enter=true / press_tab=true) or TSV paste to minimize tool-call overhead. (2) Use window_close for graceful window closing and app_launch for apps or direct safe URLs. (3) Honor authentic GUI execution — when asked to draw, browse, click, or type inside an app, perform real mouse/keyboard actions instead of substituting hidden scripts unless explicitly requested. (4) NEVER claim a task is complete until you verify every requested sub-goal via screen_capture, window_list, or wait_for_element; report any unfinished step honestly. (5) Proactively handle benign UX friction (Skip Ad / تخطي, dismiss 'Restore pages?' / 'Not now' / 'لا شكراً') while strictly honoring Focus-Lock, Human Takeover Kill-Switch, and Safety Firewall HMAC confirmations. Read resource `talon://operator/playbook` for the complete operator discipline.",
                 ),
             ),
         ]))
@@ -568,8 +568,9 @@ pub const OPERATOR_PLAYBOOK_MD: &str = "\
 
 3. **FAST ZERO-SCREENSHOT TARGETING & BATCHING**:
    - Prefer `click_element(query)` and `wait_for_element(query, click_when_found=true)` (backed by native OS Accessibility / Windows UI Automation) over guessing coordinates from scaled screenshots.
-   - Use `action_sequence` to batch purely local sequences (focus + click + type + Enter) into a single round-trip.
-   - After network navigation or app launch, wait for actual readiness (`wait_for_element` or `wait_screen_stable`) rather than blind short sleeps.
+   - Use `action_sequence` (up to 128 steps) to batch purely local sequences (focus + click + type + navigate, or entire tables/forms) into a single round-trip, and use `keyboard_type(press_enter=true)` / `keyboard_type(press_tab=true)` or TSV multi-cell text (`\\t` / `\\n`) to avoid dozens of single-cell tool calls.
+   - Use `window_close(window_id)` to close windows gracefully (WM_CLOSE) and `app_launch` to launch apps (Windows App Paths resolved automatically) or open `https://` URLs directly without `cmd.exe`.
+   - After network navigation or app launch, wait for actual readiness (`wait_for_element` or `wait_screen_stable(window_id=...)`) rather than blind short sleeps.
 
 4. **BROWSER PROFILES & MULTI-WINDOW AWARENESS**:
    - When the user asks to open a named browser account/profile (e.g. Chrome profile), launch Chrome (`--new-window`) and inspect its profile picker window rather than assuming it is a Desktop shortcut.

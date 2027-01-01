@@ -109,8 +109,8 @@ On Windows, you can also run `scripts\install-antigravity-mcp.ps1` (it backs up 
 ## 26 MCP Tools
 
 - **Vision & Inspection**: `desktop_inspect` (returns `snapshot_id`, `scale_x`/`scale_y`), `screen_capture` (returns `native_width`/`native_height`/`scale_x`/`scale_y`), `wait_screen_stable` (supports `window_id` & `region` scoping + diagnostics), `find_template`
-- **Mouse & Keyboard**: `mouse_move`, `mouse_click` (`snapshot_id` staleness protection), `mouse_drag`, `mouse_scroll`, `keyboard_type` (`focused_editable` + `target_role` reporting), `keyboard_hotkey`
-- **High-Speed Semantic & Batching**: `click_element`, `wait_for_element`, `action_sequence` (zero-screenshot UIA targeting, conditional local waits, hollow-border visual highlight overlay, and up to 32 guarded steps in one MCP round-trip)
+- **Mouse & Keyboard**: `mouse_move`, `mouse_click` (`snapshot_id` + live visual staleness protection), `mouse_drag`, `mouse_scroll`, `keyboard_type` (zero-screenshot fast UIA focus check, `press_enter`/`press_tab`, `focused_editable` + `target_role` reporting, TSV spreadsheet paste), `keyboard_hotkey`
+- **High-Speed Semantic & Batching**: `click_element`, `wait_for_element`, `action_sequence` (zero-screenshot UIA targeting, conditional local waits, hollow-border visual highlight overlay, and up to 128 guarded steps in one MCP round-trip)
 - **Window & Desktop**: `window_list`, `window_focus`, `window_close` (graceful `WM_CLOSE`), `window_lock`, `clipboard_get`, `clipboard_set`, `app_launch` (Windows `App Paths` + direct safe URL/URI launch)
 - **Shell & Voice**: `shell_exec`, `voice_command`
 - **Safety & Audit**: `safety_status`, `safety_confirm`, `kill_switch`, `audit_verify`

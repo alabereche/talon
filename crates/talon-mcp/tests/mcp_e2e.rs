@@ -560,14 +560,50 @@ fn field_feedback_fixes_regression_suite() {
     assert!(stable.result.get("max_consecutive_stable_ms").is_some());
     assert!(stable.result.get("region").is_some());
 
-    // 4. keyboard_type reports target_role & focused_editable.
+    // 4. keyboard_type reports target_role, focused_editable, and supports press_enter / press_tab.
     let typed = engine.call_tool(
         "keyboard_type",
-        &JsonValue::obj([("text", JsonValue::from("hello"))]),
+        &JsonValue::obj([
+            ("text", JsonValue::from("hello")),
+            ("press_tab", JsonValue::from(true)),
+            ("press_enter", JsonValue::from(true)),
+        ]),
     );
     assert!(typed.ok);
     assert!(typed.result.get("focused_editable").is_some());
     assert!(typed.result.get("target_role").is_some());
+    assert_eq!(typed.result.get_bool("pressed_tab"), Some(true));
+    assert_eq!(typed.result.get_bool("pressed_enter"), Some(true));
+
+    // 4b. action_sequence supports > 32 steps (up to 128) in a single MCP round-trip and rejects > 128.
+    let batch_steps: Vec<JsonValue> = (0..40)
+        .map(|_| {
+            JsonValue::obj([
+                ("tool", JsonValue::from("safety_status")),
+                ("args", JsonValue::Object(Default::default())),
+            ])
+        })
+        .collect();
+    let big_seq = engine.call_tool(
+        "action_sequence",
+        &JsonValue::obj([("steps", JsonValue::Array(batch_steps))]),
+    );
+    assert!(big_seq.ok, "40-step action_sequence must succeed: {:?}", big_seq.error_message);
+    assert_eq!(big_seq.result.get_u64("completed_steps"), Some(40));
+
+    let too_many_steps: Vec<JsonValue> = (0..129)
+        .map(|_| JsonValue::obj([("tool", JsonValue::from("safety_status"))]))
+        .collect();
+    let over_limit = engine.call_tool(
+        "action_sequence",
+        &JsonValue::obj([("steps", JsonValue::Array(too_many_steps))]),
+    );
+    assert!(!over_limit.ok);
+    assert!(over_limit
+        .error_message
+        .as_deref()
+        .unwrap_or("")
+        .contains("128"));
 
     // 5. window_close gracefully closes the window and releases Focus-Lock automatically.
     assert!(

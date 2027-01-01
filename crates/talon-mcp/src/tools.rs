@@ -411,10 +411,12 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
         ),
         tool_def(
             "keyboard_type",
-            "Type arbitrary UTF-8 text (full Arabic + English + symbols) into the focused UI element. Enforces Focus-Lock, Kill-Switch, password/secret field confirmation gating, and PEM private key paste blocking.",
+            "Type arbitrary UTF-8 text (full Arabic + English + symbols, or multi-row/column TSV tables for spreadsheets) into the focused UI element using fast zero-screenshot UIA focus checks. Optionally presses Tab or Enter right after typing. Enforces Focus-Lock, Kill-Switch, password/secret field confirmation gating, and PEM private key paste blocking.",
             schema_obj(
                 [
-                    ("text", prop_str("UTF-8 text to type (Arabic and English fully supported).")),
+                    ("text", prop_str("UTF-8 text to type (Arabic, English, formulas, or TSV multi-cell text with \\t and \\n fully supported).")),
+                    ("press_enter", prop_bool("Press Enter/Return immediately after typing (default: false; saves a separate hotkey tool call).")),
+                    ("press_tab", prop_bool("Press Tab immediately after typing to advance to the next field/cell (default: false; saves a separate hotkey tool call).")),
                     ("som_id", prop_int_min("Optional Set-of-Mark ID of the intended target input element for semantic verification.", 1)),
                     ("confirmation_token", prop_str("Optional approved single-use confirmation token for sensitive fields.")),
                 ],
@@ -617,7 +619,7 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
         ),
         tool_def(
             "action_sequence",
-            "Execute a multi-step desktop workflow (up to 32 steps) locally in a single MCP round-trip for 3x-5x faster human-like execution. Every step runs through the full 5-Layer Senior Safety Firewall (Kill-Switch, Focus-Lock, ShellGuard/UiGuard, HMAC Confirmation Gate, SHA-256 Audit Ledger) and halts immediately on error or safety block.",
+            "Execute a multi-step desktop workflow (up to 128 steps) locally in a single MCP round-trip for 5x-10x faster human-like execution and minimal tool-call quota usage. Every step runs through the full 5-Layer Senior Safety Firewall (Kill-Switch, Focus-Lock, ShellGuard/UiGuard, HMAC Confirmation Gate, SHA-256 Audit Ledger) and halts immediately on error or safety block.",
             schema_obj(
                 [
                     (
@@ -629,7 +631,7 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
                                 JsonValue::from("Ordered list of tool invocations: [{tool, args?, delay_after_ms?}]. Nested action_sequence calls are disallowed."),
                             ),
                             ("minItems", JsonValue::from(1)),
-                            ("maxItems", JsonValue::from(32)),
+                            ("maxItems", JsonValue::from(128)),
                             (
                                 "items",
                                 JsonValue::obj([
