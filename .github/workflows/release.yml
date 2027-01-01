@@ -28,8 +28,12 @@ jobs:
       - name: Resolve release tag
         id: tag
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $t = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $t = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_TAG } else { $env:REF_NAME }
           "value=$t" >> $env:GITHUB_OUTPUT
 
       - name: Build, test, and package Windows x64 distribution
@@ -69,11 +73,15 @@ jobs:
 
       - name: Resolve release tag
         id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "value=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "value=$INPUT_TAG" >> "$GITHUB_OUTPUT"
           else
-            echo "value=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "value=$REF_NAME" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build and test release binary
@@ -84,8 +92,9 @@ jobs:
           cargo test --workspace --release
 
       - name: Package Linux tarball and checksum
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
         run: |
-          TAG="${{ steps.tag.outputs.value }}"
           STAGE="dist/TALON-${TAG}-linux-x86_64"
           mkdir -p "$STAGE"
           cp target/release/talon "$STAGE/talon"
@@ -111,11 +120,15 @@ jobs:
 
       - name: Resolve release tag
         id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "value=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "value=$INPUT_TAG" >> "$GITHUB_OUTPUT"
           else
-            echo "value=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "value=$REF_NAME" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Download release artifacts
@@ -132,8 +145,8 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.value }}
         run: |
-          TAG="${{ steps.tag.outputs.value }}"
           gh release create "$TAG" \
             release-assets/* \
             --title "TALON ${TAG}" \
