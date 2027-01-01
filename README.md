@@ -1,6 +1,18 @@
+<p align="center">
+  <img src="assets/talon-hero.jpg" alt="TALON — Computer-Use MCP Engine" width="100%" />
+</p>
+
 # TALON (`talon-mcp`)
 
-TALON is a local Model Context Protocol (**MCP**) server and desktop automation engine written in **Rust + C11** with zero external crate dependencies. It gives MCP-compatible AI clients (Antigravity, Claude Desktop, Cursor, VS Code) structured screen inspection, mouse and keyboard control, window management, and guarded shell execution under a local safety firewall.
+TALON is a local Model Context Protocol (**MCP**) server and desktop automation engine written in **Rust + C11** with zero external crate dependencies. It gives MCP-compatible AI clients (Antigravity, Claude Code, Codex, Cursor, VS Code) structured screen inspection, mouse and keyboard control, window management, and guarded shell execution under a local safety firewall.
+
+---
+
+## Demo
+
+**[Watch the continuous 67s HD demo (1080p, 6.85 MB)](assets/talon-demo.mp4)**
+
+Unedited end-to-end Windows run triggered by a single natural-language prompt — pasting the prompt, opening Chrome, building and styling a monthly sales & expenses report in Google Sheets with live formulas and a bar chart, verifying the net profit (`15,200`) in Windows Calculator, exporting the report as a PDF, closing Chrome and Calculator gracefully, and opening the finished PDF.
 
 ---
 
