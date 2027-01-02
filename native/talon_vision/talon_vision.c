@@ -37,6 +37,9 @@ static double fast_sqrt(double x) {
 }
 
 static inline int32_t abs_i32(int32_t v) {
+    if (v == INT32_MIN) {
+        return INT32_MAX;
+    }
     return (v < 0) ? -v : v;
 }
 
@@ -58,12 +61,23 @@ static inline uint8_t rgba_luma(uint8_t r, uint8_t g, uint8_t b) {
     return (uint8_t)((77u * (uint32_t)r + 150u * (uint32_t)g + 29u * (uint32_t)b + 128u) >> 8);
 }
 
+#define TALON_MAX_IMAGE_DIM    16384u
+#define TALON_MAX_IMAGE_PIXELS 67108864ULL /* 64M pixels (~256 MiB RGBA max) */
+
+static inline int checked_mul_size(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) {
+        return 0;
+    }
+    *out = a * b;
+    return 1;
+}
+
 static inline int dims_valid(uint32_t w, uint32_t h) {
-    if (w == 0 || h == 0 || w > 32768u || h > 32768u) {
+    if (w == 0 || h == 0 || w > TALON_MAX_IMAGE_DIM || h > TALON_MAX_IMAGE_DIM) {
         return 0;
     }
     uint64_t pixels = (uint64_t)w * (uint64_t)h;
-    if (pixels > (uint64_t)(SIZE_MAX / 4u)) {
+    if (pixels > TALON_MAX_IMAGE_PIXELS || pixels > (uint64_t)(SIZE_MAX / 8u)) {
         return 0;
     }
     return 1;
@@ -1026,8 +1040,13 @@ static int build_gray_integrals(const uint8_t *gray, uint32_t w, uint32_t h,
                                 uint64_t **out_i1, uint64_t **out_i2) {
     const size_t iw = (size_t)w + 1u;
     const size_t ih = (size_t)h + 1u;
-    uint64_t *i1 = (uint64_t *)calloc(iw * ih, sizeof(uint64_t));
-    uint64_t *i2 = (uint64_t *)calloc(iw * ih, sizeof(uint64_t));
+    size_t count = 0;
+    size_t bytes = 0;
+    if (!checked_mul_size(iw, ih, &count) || !checked_mul_size(count, sizeof(uint64_t), &bytes)) {
+        return -1;
+    }
+    uint64_t *i1 = (uint64_t *)calloc(count, sizeof(uint64_t));
+    uint64_t *i2 = (uint64_t *)calloc(count, sizeof(uint64_t));
     if (!i1 || !i2) {
         free(i1);
         free(i2);
@@ -1058,8 +1077,13 @@ static int build_gray_integrals(const uint8_t *gray, uint32_t w, uint32_t h,
 
 static int prepare_template(const uint8_t *ndl, uint32_t nw, uint32_t nh,
                             double **out_tz, double *out_denom, double *out_mean) {
-    const size_t n = (size_t)nw * (size_t)nh;
-    double *tz = (double *)malloc(n * sizeof(double));
+    size_t n = 0;
+    size_t bytes = 0;
+    if (!checked_mul_size((size_t)nw, (size_t)nh, &n) ||
+        !checked_mul_size(n, sizeof(double), &bytes)) {
+        return -1;
+    }
+    double *tz = (double *)malloc(bytes);
     if (!tz) return -1;
 
     uint64_t sum = 0;
@@ -1446,10 +1470,21 @@ void talon_resize_rgba(const uint8_t *src_rgba, uint32_t sw, uint32_t sh,
         return;
     }
 
-    const size_t tmp_stride = (size_t)dw * 4u;
-    uint8_t *tmp = (uint8_t *)malloc((size_t)sh * tmp_stride);
-    h_box_span_t *hspans = (h_box_span_t *)malloc((size_t)dw * sizeof(h_box_span_t));
-    float *row_acc = (float *)malloc(tmp_stride * sizeof(float));
+    size_t tmp_stride = 0;
+    size_t tmp_bytes = 0;
+    size_t hspan_bytes = 0;
+    size_t row_acc_bytes = 0;
+    const size_t max_tmp_bytes = 64u * 1024u * 1024u;
+    int can_alloc =
+        checked_mul_size((size_t)dw, 4u, &tmp_stride) &&
+        checked_mul_size((size_t)sh, tmp_stride, &tmp_bytes) &&
+        tmp_bytes <= max_tmp_bytes &&
+        checked_mul_size((size_t)dw, sizeof(h_box_span_t), &hspan_bytes) &&
+        checked_mul_size(tmp_stride, sizeof(float), &row_acc_bytes);
+
+    uint8_t *tmp = can_alloc ? (uint8_t *)malloc(tmp_bytes) : NULL;
+    h_box_span_t *hspans = can_alloc ? (h_box_span_t *)malloc(hspan_bytes) : NULL;
+    float *row_acc = can_alloc ? (float *)malloc(row_acc_bytes) : NULL;
     if (!tmp || !hspans || !row_acc) {
         free(tmp);
         free(hspans);
@@ -2457,7 +2492,7 @@ int talon_decode_png(const uint8_t *png, size_t png_len,
 
     uint32_t w = 0, h = 0;
     uint8_t bit_depth = 0, color_type = 0;
-    int seen_ihdr = 0, seen_iend = 0;
+    int seen_ihdr = 0, seen_idat = 0, idat_closed = 0, seen_iend = 0;
 
     uint8_t *idat_buf = NULL;
     size_t idat_len = 0;
@@ -2502,11 +2537,16 @@ int talon_decode_png(const uint8_t *png, size_t png_len,
             }
             seen_ihdr = 1;
         } else if (memcmp(ctype, "IDAT", 4u) == 0) {
-            if (!seen_ihdr) {
+            if (!seen_ihdr || idat_closed) {
                 free(idat_buf);
                 return -1;
             }
+            seen_idat = 1;
             if (clen > 0) {
+                if ((size_t)clen > SIZE_MAX - idat_len) {
+                    free(idat_buf);
+                    return -1;
+                }
                 if (idat_len + (size_t)clen > idat_cap) {
                     size_t new_cap = (idat_cap == 0) ? 4096u : idat_cap;
                     while (new_cap < idat_len + (size_t)clen) {
@@ -2528,10 +2568,17 @@ int talon_decode_png(const uint8_t *png, size_t png_len,
                 idat_len += (size_t)clen;
             }
         } else if (memcmp(ctype, "IEND", 4u) == 0) {
+            if (clen != 0u) {
+                free(idat_buf);
+                return -1;
+            }
             seen_iend = 1;
             pos += 12u + (size_t)clen;
             break;
         } else {
+            if (seen_idat) {
+                idat_closed = 1;
+            }
             /* Reject unknown critical chunks (bit 5 of first byte == 0) */
             if ((ctype[0] & 0x20u) == 0u && memcmp(ctype, "PLTE", 4u) != 0) {
                 free(idat_buf);
@@ -2552,8 +2599,14 @@ int talon_decode_png(const uint8_t *png, size_t png_len,
     else if (color_type == 0u) bpp = 1u;
     else if (color_type == 4u) bpp = 2u;
 
-    const size_t stride = (size_t)w * (size_t)bpp;
-    const size_t expected_raw = (size_t)h * (stride + 1u);
+    size_t stride = 0;
+    size_t expected_raw = 0;
+    if (!checked_mul_size((size_t)w, (size_t)bpp, &stride) ||
+        stride == SIZE_MAX ||
+        !checked_mul_size((size_t)h, stride + 1u, &expected_raw)) {
+        free(idat_buf);
+        return -1;
+    }
     uint8_t *raw = (uint8_t *)malloc(expected_raw);
     if (!raw) {
         free(idat_buf);
@@ -2567,22 +2620,17 @@ int talon_decode_png(const uint8_t *png, size_t png_len,
         return -1;
     }
 
-    /* Unfilter all 5 PNG scanline filters in-place per row using previous reconstructed row */
-    uint8_t *recon = (uint8_t *)malloc((size_t)h * stride);
-    if (!recon) {
-        free(raw);
-        return -1;
-    }
-
+    /* Unfilter all 5 PNG scanline filters IN-PLACE inside `raw` (dst row y is at y*stride <= y*(stride+1)+1,
+     * so writing row y never overwrites unread filter/source bytes of row y or any later row). */
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t *frow = raw + (size_t)y * (stride + 1u);
         uint8_t ftype = frow[0];
         const uint8_t *src = frow + 1u;
-        uint8_t *dst = recon + (size_t)y * stride;
-        const uint8_t *prev = (y > 0) ? (recon + (size_t)(y - 1u) * stride) : NULL;
+        uint8_t *dst = raw + (size_t)y * stride;
+        const uint8_t *prev = (y > 0) ? (raw + (size_t)(y - 1u) * stride) : NULL;
 
         if (ftype == 0u) {
-            memcpy(dst, src, stride);
+            memmove(dst, src, stride);
         } else if (ftype == 1u) {
             for (size_t i = 0; i < bpp; ++i) dst[i] = src[i];
             for (size_t i = bpp; i < stride; ++i) dst[i] = (uint8_t)(src[i] + dst[i - bpp]);
@@ -2590,7 +2638,7 @@ int talon_decode_png(const uint8_t *png, size_t png_len,
             if (prev) {
                 for (size_t i = 0; i < stride; ++i) dst[i] = (uint8_t)(src[i] + prev[i]);
             } else {
-                memcpy(dst, src, stride);
+                memmove(dst, src, stride);
             }
         } else if (ftype == 3u) {
             for (size_t i = 0; i < stride; ++i) {
@@ -2606,39 +2654,42 @@ int talon_decode_png(const uint8_t *png, size_t png_len,
                 dst[i] = (uint8_t)(src[i] + paeth_pred(a, b, c));
             }
         } else {
-            free(recon);
             free(raw);
             return -1;
         }
     }
 
-    free(raw);
-
     if (color_type == 6u) {
-        *out_rgba = recon;
+        *out_rgba = raw;
         *out_w = w;
         *out_h = h;
         return 0;
     }
 
     /* Convert RGB (2), Gray (0), or GrayA (4) -> RGBA */
-    const size_t npix = (size_t)w * (size_t)h;
-    uint8_t *rgba = (uint8_t *)malloc(npix * 4u);
+    size_t npix = 0;
+    size_t rgba_bytes = 0;
+    if (!checked_mul_size((size_t)w, (size_t)h, &npix) ||
+        !checked_mul_size(npix, 4u, &rgba_bytes)) {
+        free(raw);
+        return -1;
+    }
+    uint8_t *rgba = (uint8_t *)malloc(rgba_bytes);
     if (!rgba) {
-        free(recon);
+        free(raw);
         return -1;
     }
 
     if (color_type == 2u) {
         for (size_t i = 0; i < npix; ++i) {
-            rgba[i * 4u + 0u] = recon[i * 3u + 0u];
-            rgba[i * 4u + 1u] = recon[i * 3u + 1u];
-            rgba[i * 4u + 2u] = recon[i * 3u + 2u];
+            rgba[i * 4u + 0u] = raw[i * 3u + 0u];
+            rgba[i * 4u + 1u] = raw[i * 3u + 1u];
+            rgba[i * 4u + 2u] = raw[i * 3u + 2u];
             rgba[i * 4u + 3u] = 255u;
         }
     } else if (color_type == 0u) {
         for (size_t i = 0; i < npix; ++i) {
-            uint8_t g = recon[i];
+            uint8_t g = raw[i];
             rgba[i * 4u + 0u] = g;
             rgba[i * 4u + 1u] = g;
             rgba[i * 4u + 2u] = g;
@@ -2646,15 +2697,15 @@ int talon_decode_png(const uint8_t *png, size_t png_len,
         }
     } else {
         for (size_t i = 0; i < npix; ++i) {
-            uint8_t g = recon[i * 2u + 0u];
+            uint8_t g = raw[i * 2u + 0u];
             rgba[i * 4u + 0u] = g;
             rgba[i * 4u + 1u] = g;
             rgba[i * 4u + 2u] = g;
-            rgba[i * 4u + 3u] = recon[i * 2u + 1u];
+            rgba[i * 4u + 3u] = raw[i * 2u + 1u];
         }
     }
 
-    free(recon);
+    free(raw);
     *out_rgba = rgba;
     *out_w = w;
     *out_h = h;

@@ -217,7 +217,7 @@ pub fn plan_trajectory(from: Point, to: Point, cfg: &TrajectoryConfig) -> Vec<Tr
             let auto = (16.0 + dist.sqrt() * 1.15).round() as usize;
             auto.clamp(16, 44)
         })
-        .max(2);
+        .clamp(2, 2048);
 
     let total_duration_us = cfg.duration_us.unwrap_or_else(|| {
         // Snappy Fitts's Law human timing: ~85ms base + logarithmic distance scaling (capped at 260ms).
@@ -239,7 +239,11 @@ pub fn plan_trajectory(from: Point, to: Point, cfg: &TrajectoryConfig) -> Vec<Tr
 
     // Subtle micro-arc control points along [0.22..0.36] and [0.66..0.82] of the chord.
     // Keeping 0 < alpha1 < alpha2 < 1 guarantees monotonic chord projection on [0, 1].
-    let max_curv = cfg.curvature.clamp(0.0, 0.35);
+    let max_curv = if cfg.curvature.is_finite() {
+        cfg.curvature.clamp(0.0, 0.35)
+    } else {
+        0.0
+    };
     let arc_sign = if rng.next_u64() & 1 == 0 { 1.0 } else { -1.0 };
     let alpha1 = 0.25 + 0.10 * rng.next_unit();
     let alpha2 = 0.68 + 0.12 * rng.next_unit();
@@ -252,7 +256,11 @@ pub fn plan_trajectory(from: Point, to: Point, cfg: &TrajectoryConfig) -> Vec<Tr
     let p1 = (p0.0 + alpha1 * dx + offset1 * nx, p0.1 + alpha1 * dy + offset1 * ny);
     let p2 = (p0.0 + alpha2 * dx + offset2 * nx, p0.1 + alpha2 * dy + offset2 * ny);
 
-    let overshoot = cfg.overshoot.clamp(0.0, 0.20);
+    let overshoot = if cfg.overshoot.is_finite() {
+        cfg.overshoot.clamp(0.0, 0.20)
+    } else {
+        0.0
+    };
     let base_step_us = total_duration_us / (steps as u64);
     let mut remainder_us = total_duration_us % (steps as u64);
 

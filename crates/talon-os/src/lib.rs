@@ -35,7 +35,7 @@ pub use driver::{
 };
 #[cfg(target_os = "linux")]
 pub use linux_x11::{
-    char_to_keysym, detect_atspi_bus, is_native_x11_linked, key_name_to_keysym, LinuxX11Driver,
+    char_to_keysym, is_native_x11_linked, key_name_to_keysym, LinuxX11Driver,
 };
 #[cfg(target_os = "macos")]
 pub use macos_ax::MacOsAxDriver;
@@ -48,8 +48,9 @@ pub use windows_win32::WindowsWin32Driver;
 /// Selects which desktop automation backend [`create_driver`] instantiates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendMode {
-    /// Auto-detects the native OS display backend when available and falls back
-    /// cleanly to [`VirtualDesktopDriver`] on headless hosts without an active GUI session.
+    /// Connects to the native OS desktop backend for the current platform, returning an
+    /// explicit error if no live GUI session is available (use [`BackendMode::Virtual`]
+    /// explicitly for headless testing or simulation).
     Auto,
     /// Explicitly connects to a Linux X11 display (`None` uses `$DISPLAY`, `Some(":99")`
     /// targets a specific display).
@@ -119,34 +120,37 @@ pub fn create_driver(mode: BackendMode) -> Result<Arc<dyn DesktopDriver>, TalonE
         BackendMode::Auto => {
             #[cfg(target_os = "linux")]
             {
-                if std::env::var("DISPLAY")
-                    .ok()
-                    .filter(|d| !d.trim().is_empty())
-                    .is_some()
-                {
-                    if let Ok(drv) = LinuxX11Driver::open(None) {
-                        return Ok(Arc::new(drv));
-                    }
-                }
-                Ok(Arc::new(VirtualDesktopDriver::new()))
+                let drv = LinuxX11Driver::open(None).map_err(|e| {
+                    TalonError::Io(format!(
+                        "native Linux X11 backend unavailable ({e}); set DISPLAY for a live X11 session or pass `--backend virtual` explicitly for simulation"
+                    ))
+                })?;
+                Ok(Arc::new(drv))
             }
             #[cfg(target_os = "windows")]
             {
-                if let Ok(drv) = WindowsWin32Driver::new() {
-                    return Ok(Arc::new(drv));
-                }
-                Ok(Arc::new(VirtualDesktopDriver::new()))
+                let drv = WindowsWin32Driver::new().map_err(|e| {
+                    TalonError::Io(format!(
+                        "native Windows Win32 backend unavailable ({e}); pass `--backend virtual` explicitly for simulation"
+                    ))
+                })?;
+                Ok(Arc::new(drv))
             }
             #[cfg(target_os = "macos")]
             {
-                if let Ok(drv) = MacOsAxDriver::new() {
-                    return Ok(Arc::new(drv));
-                }
-                Ok(Arc::new(VirtualDesktopDriver::new()))
+                let drv = MacOsAxDriver::new().map_err(|e| {
+                    TalonError::Io(format!(
+                        "native macOS backend unavailable ({e}); pass `--backend virtual` explicitly for simulation"
+                    ))
+                })?;
+                Ok(Arc::new(drv))
             }
             #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
             {
-                Ok(Arc::new(VirtualDesktopDriver::new()))
+                Err(TalonError::Io(
+                    "no native desktop backend for this OS; pass `--backend virtual` explicitly for simulation"
+                        .to_string(),
+                ))
             }
         }
     }

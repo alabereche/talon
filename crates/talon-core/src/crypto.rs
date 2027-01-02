@@ -7,13 +7,21 @@
 
 #[cfg(not(target_os = "windows"))]
 use std::fs::File;
-use std::hint::black_box;
 #[cfg(not(target_os = "windows"))]
 use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::ptr::{read_volatile, write_volatile};
 
 use crate::types::TalonError;
+
+/// Best-effort volatile zeroization of sensitive stack buffers.
+#[inline(never)]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
+        unsafe { write_volatile(b, 0u8) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
 
 const SHA256_H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -89,7 +97,7 @@ impl Sha256 {
 
     /// Finalizes the digest and returns the 32-byte SHA-256 hash.
     pub fn finalize(mut self) -> [u8; 32] {
-        let bit_len = (self.total_len as u128) * 8;
+        let bit_len = self.total_len.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
 
@@ -107,7 +115,7 @@ impl Sha256 {
             }
         }
 
-        self.buf[56..64].copy_from_slice(&(bit_len as u64).to_be_bytes());
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
         let block = self.buf;
         self.compress(&block);
 
@@ -115,6 +123,7 @@ impl Sha256 {
         for (i, word) in self.state.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
+        zeroize_bytes(&mut self.buf);
         out
     }
 
@@ -189,12 +198,13 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex_encode(&sha256(data))
 }
 
-/// Computes RFC 4231 HMAC-SHA256 over `msg` using `key`.
+/// Computes RFC 4231 HMAC-SHA256 over `msg` using `key`, zeroizing intermediate key buffers.
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {
-        let hashed = sha256(key);
+        let mut hashed = sha256(key);
         k_block[..32].copy_from_slice(&hashed);
+        zeroize_bytes(&mut hashed);
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
@@ -209,12 +219,18 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut inner = Sha256::new();
     inner.update(&ipad);
     inner.update(msg);
-    let inner_digest = inner.finalize();
+    let mut inner_digest = inner.finalize();
 
     let mut outer = Sha256::new();
     outer.update(&opad);
     outer.update(&inner_digest);
-    outer.finalize()
+    let out = outer.finalize();
+
+    zeroize_bytes(&mut k_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
+    zeroize_bytes(&mut inner_digest);
+    out
 }
 
 /// Computes lowercase hex-encoded RFC 4231 HMAC-SHA256.
@@ -225,16 +241,20 @@ pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
 /// Constant-time equality comparison for equal-length byte slices.
 ///
 /// Returns `false` if slice lengths differ; otherwise accumulates bitwise XOR
-/// across every byte without early exit.
+/// across every byte via volatile reads to resist early-exit optimization.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
     let mut diff: u8 = 0;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= black_box(x ^ y);
+        // SAFETY: local stack references are valid and initialized.
+        let vx = unsafe { read_volatile(&x) };
+        let vy = unsafe { read_volatile(&y) };
+        diff |= vx ^ vy;
     }
-    black_box(diff) == 0
+    // SAFETY: `diff` is a valid initialized local variable.
+    unsafe { read_volatile(&diff) == 0 }
 }
 
 const SHA1_H0: [u32; 5] = [
@@ -571,11 +591,11 @@ fn hex_nibble(b: u8) -> Result<u8, TalonError> {
     }
 }
 
-static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 /// Reads `N` cryptographically strong random bytes from the OS CSPRNG
-/// (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix), falling back to a SHA-256
-/// entropy mixer only if the OS RNG is unavailable.
+/// (`BCryptGenRandom` on Windows, `getrandom(2)` / `/dev/urandom` on Linux/Unix).
+///
+/// Fails closed (panics) if the operating system CSPRNG cannot supply `N` bytes,
+/// never falling back to predictable wall-clock or process-metadata entropy.
 pub fn os_random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     if N == 0 {
@@ -593,61 +613,59 @@ pub fn os_random_bytes<const N: usize>() -> [u8; N] {
             ) -> i32;
         }
         const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        if let Ok(len_u32) = u32::try_from(N) {
-            let status = unsafe {
-                BCryptGenRandom(
-                    std::ptr::null_mut(),
-                    out.as_mut_ptr(),
-                    len_u32,
-                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        let len_u32 = u32::try_from(N).expect("os_random_bytes length exceeds u32::MAX");
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                out.as_mut_ptr(),
+                len_u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            return out;
+        }
+        panic!("OS CSPRNG (BCryptGenRandom) failed with NTSTATUS 0x{status:08X}; refusing to use weak entropy");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn getrandom(buf: *mut std::ffi::c_void, buflen: usize, flags: u32) -> isize;
+        }
+        let mut filled = 0usize;
+        let mut getrandom_supported = true;
+        while filled < N {
+            // SAFETY: `out[filled..]` is a valid writable buffer of `N - filled` bytes.
+            let n = unsafe {
+                getrandom(
+                    out[filled..].as_mut_ptr() as *mut std::ffi::c_void,
+                    N - filled,
+                    0,
                 )
             };
-            if status == 0 {
-                return out;
+            if n > 0 {
+                filled += n as usize;
+                continue;
             }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            getrandom_supported = false;
+            break;
+        }
+        if getrandom_supported && filled == N {
+            return out;
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(mut file) = File::open("/dev/urandom") {
-            if file.read_exact(&mut out).is_ok() {
-                return out;
-            }
-        }
+        let mut file = File::open("/dev/urandom")
+            .expect("OS CSPRNG (/dev/urandom) unavailable; refusing to use weak entropy");
+        file.read_exact(&mut out)
+            .expect("OS CSPRNG (/dev/urandom) read failed; refusing to use weak entropy");
+        out
     }
-
-    // Fallback SHA-256 CTR-style entropy mixer.
-    let now_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mono_ns = Instant::now().elapsed().as_nanos();
-    let pid = std::process::id();
-    let stack_addr = (&out as *const [u8; N]) as usize;
-    let seq = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-    let mut seed_hasher = Sha256::new();
-    seed_hasher.update(b"TALON-FALLBACK-RNG-V1");
-    seed_hasher.update(&now_ns.to_le_bytes());
-    seed_hasher.update(&mono_ns.to_le_bytes());
-    seed_hasher.update(&pid.to_le_bytes());
-    seed_hasher.update(&stack_addr.to_le_bytes());
-    seed_hasher.update(&seq.to_le_bytes());
-    let seed = seed_hasher.finalize();
-
-    let mut offset = 0usize;
-    let mut block_idx = 0u64;
-    while offset < N {
-        let mut h = Sha256::new();
-        h.update(&seed);
-        h.update(&block_idx.to_le_bytes());
-        let block = h.finalize();
-        let take = (N - offset).min(32);
-        out[offset..offset + take].copy_from_slice(&block[..take]);
-        offset += take;
-        block_idx += 1;
-    }
-    out
 }
 
 #[cfg(test)]

@@ -99,18 +99,20 @@ extern "C" {
         mouse_cursor_position: CGPoint,
         mouse_button: CGMouseButton,
     ) -> CGEventRef;
-    fn CGEventCreateScrollWheelEvent(
+    fn CGEventCreateScrollWheelEvent2(
         source: CGEventSourceRef,
         units: CGScrollEventUnit,
         wheel_count: u32,
         wheel1: i32,
         wheel2: i32,
+        wheel3: i32,
     ) -> CGEventRef;
     fn CGEventCreateKeyboardEvent(
         source: CGEventSourceRef,
         virtual_key: u16,
         key_down: bool,
     ) -> CGEventRef;
+    fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventKeyboardSetUnicodeString(
         event: CGEventRef,
         string_length: usize,
@@ -133,6 +135,11 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: CFTypeRef);
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
     fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
     fn CFDataGetLength(the_data: CFDataRef) -> isize;
     fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
@@ -145,6 +152,8 @@ extern "C" {
         encoding: u32,
         is_external: bool,
     ) -> CFStringRef;
+    fn CFStringGetLength(the_string: CFStringRef) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     fn CFStringGetCString(
         the_string: CFStringRef,
         buffer: *mut u8,
@@ -152,6 +161,12 @@ extern "C" {
         encoding: u32,
     ) -> bool;
     fn CFNumberGetValue(number: CFNumberRef, the_type: i32, value_ptr: *mut c_void) -> bool;
+}
+
+unsafe fn cf_release_if_non_null(cf: CFTypeRef) {
+    if !cf.is_null() {
+        CFRelease(cf);
+    }
 }
 
 fn cf_str(s: &str) -> CFStringRef {
@@ -167,10 +182,19 @@ fn cf_str(s: &str) -> CFStringRef {
 }
 
 fn cf_string_to_rust(s: CFStringRef) -> String {
-    if s.is_null() {
+    if s.is_null() || unsafe { CFGetTypeID(s) != CFStringGetTypeID() } {
         return String::new();
     }
-    let mut buf = vec![0u8; 512];
+    let utf16_len = unsafe { CFStringGetLength(s) };
+    if utf16_len <= 0 {
+        return String::new();
+    }
+    let max_bytes =
+        unsafe { CFStringGetMaximumSizeForEncoding(utf16_len, K_CF_STRING_ENCODING_UTF8) };
+    if max_bytes <= 0 || max_bytes > 1024 * 1024 {
+        return String::new();
+    }
+    let mut buf = vec![0u8; (max_bytes as usize) + 1];
     let ok = unsafe {
         CFStringGetCString(
             s,
@@ -187,10 +211,16 @@ fn cf_string_to_rust(s: CFStringRef) -> String {
 }
 
 fn dict_get_i64(dict: CFDictionaryRef, key: &str) -> Option<i64> {
+    if dict.is_null() || unsafe { CFGetTypeID(dict) != CFDictionaryGetTypeID() } {
+        return None;
+    }
     let k = cf_str(key);
+    if k.is_null() {
+        return None;
+    }
     let val = unsafe { CFDictionaryGetValue(dict, k) };
-    unsafe { CFRelease(k) };
-    if val.is_null() {
+    unsafe { cf_release_if_non_null(k) };
+    if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
         return None;
     }
     let mut out: i64 = 0;
@@ -209,10 +239,16 @@ fn dict_get_i64(dict: CFDictionaryRef, key: &str) -> Option<i64> {
 }
 
 fn dict_get_f64(dict: CFDictionaryRef, key: &str) -> Option<f64> {
+    if dict.is_null() || unsafe { CFGetTypeID(dict) != CFDictionaryGetTypeID() } {
+        return None;
+    }
     let k = cf_str(key);
+    if k.is_null() {
+        return None;
+    }
     let val = unsafe { CFDictionaryGetValue(dict, k) };
-    unsafe { CFRelease(k) };
-    if val.is_null() {
+    unsafe { cf_release_if_non_null(k) };
+    if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
         return None;
     }
     let mut out: f64 = 0.0;
@@ -231,9 +267,15 @@ fn dict_get_f64(dict: CFDictionaryRef, key: &str) -> Option<f64> {
 }
 
 fn dict_get_string(dict: CFDictionaryRef, key: &str) -> String {
+    if dict.is_null() || unsafe { CFGetTypeID(dict) != CFDictionaryGetTypeID() } {
+        return String::new();
+    }
     let k = cf_str(key);
+    if k.is_null() {
+        return String::new();
+    }
     let val = unsafe { CFDictionaryGetValue(dict, k) };
-    unsafe { CFRelease(k) };
+    unsafe { cf_release_if_non_null(k) };
     if val.is_null() {
         String::new()
     } else {
@@ -407,27 +449,36 @@ impl DesktopDriver for MacOsAxDriver {
         let h = unsafe { CGImageGetHeight(image) } as u32;
         let stride = unsafe { CGImageGetBytesPerRow(image) };
         let provider = unsafe { CGImageGetDataProvider(image) };
+        if provider.is_null() || w == 0 || h == 0 {
+            unsafe { CGImageRelease(image) };
+            return Err(TalonError::Io("CGImageGetDataProvider returned NULL".to_string()));
+        }
         let cf_data = unsafe { CGDataProviderCopyData(provider) };
 
-        if cf_data.is_null() || w == 0 || h == 0 {
-            if !cf_data.is_null() {
-                unsafe { CFRelease(cf_data) };
-            }
+        if cf_data.is_null() {
             unsafe { CGImageRelease(image) };
             return Err(TalonError::Io("failed to read CGImage pixel data".to_string()));
         }
 
         let raw_ptr = unsafe { CFDataGetBytePtr(cf_data) };
-        let raw_len = unsafe { CFDataGetLength(cf_data) } as usize;
+        let raw_len_isize = unsafe { CFDataGetLength(cf_data) };
+        if raw_ptr.is_null() || raw_len_isize <= 0 {
+            unsafe {
+                CFRelease(cf_data);
+                CGImageRelease(image);
+            }
+            return Err(TalonError::Io("empty or null CGImage pixel buffer".to_string()));
+        }
+        let raw_len = raw_len_isize as usize;
         let raw = unsafe { std::slice::from_raw_parts(raw_ptr, raw_len) };
 
         let byte_len = FrameRgba::expected_byte_len(w, h)?;
         let mut out = vec![0u8; byte_len];
         for row in 0..(h as usize) {
-            let src_row = row * stride;
+            let src_row = row.saturating_mul(stride);
             let dst_row = row * (w as usize) * 4;
             for col in 0..(w as usize) {
-                let s = src_row + col * 4;
+                let s = src_row.saturating_add(col * 4);
                 let d = dst_row + col * 4;
                 if s + 3 < raw.len() {
                     // CGDisplayCreateImage yields BGRA on little-endian macOS.
@@ -515,7 +566,7 @@ impl DesktopDriver for MacOsAxDriver {
         if clicks == 0 {
             return Ok(());
         }
-        let amount = (clicks as i32) * 3;
+        let amount = (clicks.min(1000) as i32).saturating_mul(3);
         let (v, h) = match dir {
             ScrollDirection::Up => (amount, 0),
             ScrollDirection::Down => (-amount, 0),
@@ -523,11 +574,11 @@ impl DesktopDriver for MacOsAxDriver {
             ScrollDirection::Right => (0, -amount),
         };
         let ev = unsafe {
-            CGEventCreateScrollWheelEvent(ptr::null_mut(), K_CG_SCROLL_EVENT_UNIT_LINE, 2, v, h)
+            CGEventCreateScrollWheelEvent2(ptr::null_mut(), K_CG_SCROLL_EVENT_UNIT_LINE, 2, v, h, 0)
         };
         if ev.is_null() {
             return Err(TalonError::Io(
-                "CGEventCreateScrollWheelEvent failed".to_string(),
+                "CGEventCreateScrollWheelEvent2 failed".to_string(),
             ));
         }
         unsafe {
@@ -542,24 +593,23 @@ impl DesktopDriver for MacOsAxDriver {
             .input_lock
             .lock()
             .map_err(|_| TalonError::Internal("macOS input lock poisoned".to_string()))?;
-        let units: Vec<u16> = text.encode_utf16().collect();
-        for chunk in units.chunks(16) {
+        // Emit per Unicode scalar value so UTF-16 surrogate pairs are never split across events.
+        let mut buf = [0u16; 2];
+        for ch in text.chars() {
+            let encoded = ch.encode_utf16(&mut buf);
             let down = unsafe { CGEventCreateKeyboardEvent(ptr::null_mut(), 0, true) };
             let up = unsafe { CGEventCreateKeyboardEvent(ptr::null_mut(), 0, false) };
             if down.is_null() || up.is_null() {
-                if !down.is_null() {
-                    unsafe { CFRelease(down as CFTypeRef) };
-                }
-                if !up.is_null() {
-                    unsafe { CFRelease(up as CFTypeRef) };
+                unsafe {
+                    cf_release_if_non_null(down as CFTypeRef);
+                    cf_release_if_non_null(up as CFTypeRef);
                 }
                 return Err(TalonError::Io(
                     "CGEventCreateKeyboardEvent failed".to_string(),
                 ));
             }
             unsafe {
-                CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
-                CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                CGEventKeyboardSetUnicodeString(down, encoded.len(), encoded.as_ptr());
                 CGEventPost(K_CG_HID_EVENT_TAP, down);
                 CGEventPost(K_CG_HID_EVENT_TAP, up);
                 CFRelease(down as CFTypeRef);
@@ -575,8 +625,21 @@ impl DesktopDriver for MacOsAxDriver {
                 "press_hotkey requires at least one key".to_string(),
             ));
         }
+        const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+        const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+        const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+        const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
+        let mut mod_flags: u64 = 0;
         let mut codes = Vec::with_capacity(keys.len());
         for k in keys {
+            match k.trim().to_ascii_lowercase().as_str() {
+                "shift" | "lshift" | "rshift" => mod_flags |= K_CG_EVENT_FLAG_MASK_SHIFT,
+                "ctrl" | "control" | "lctrl" | "rctrl" => mod_flags |= K_CG_EVENT_FLAG_MASK_CONTROL,
+                "alt" | "lalt" | "ralt" | "option" => mod_flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE,
+                "cmd" | "command" | "super" | "meta" => mod_flags |= K_CG_EVENT_FLAG_MASK_COMMAND,
+                _ => {}
+            }
             codes.push(key_name_to_macos_keycode(k)?);
         }
         let _guard = self
@@ -588,6 +651,9 @@ impl DesktopDriver for MacOsAxDriver {
             let ev = unsafe { CGEventCreateKeyboardEvent(ptr::null_mut(), code, true) };
             if !ev.is_null() {
                 unsafe {
+                    if mod_flags != 0 {
+                        CGEventSetFlags(ev, mod_flags);
+                    }
                     CGEventPost(K_CG_HID_EVENT_TAP, ev);
                     CFRelease(ev as CFTypeRef);
                 }
@@ -597,6 +663,9 @@ impl DesktopDriver for MacOsAxDriver {
             let ev = unsafe { CGEventCreateKeyboardEvent(ptr::null_mut(), code, false) };
             if !ev.is_null() {
                 unsafe {
+                    if mod_flags != 0 {
+                        CGEventSetFlags(ev, mod_flags);
+                    }
                     CGEventPost(K_CG_HID_EVENT_TAP, ev);
                     CFRelease(ev as CFTypeRef);
                 }
@@ -632,8 +701,13 @@ impl DesktopDriver for MacOsAxDriver {
             let app_class = dict_get_string(dict, "kCGWindowOwnerName");
 
             let bounds_key = cf_str("kCGWindowBounds");
-            let bounds_dict = unsafe { CFDictionaryGetValue(dict, bounds_key) } as CFDictionaryRef;
-            unsafe { CFRelease(bounds_key) };
+            let bounds_dict = if bounds_key.is_null() {
+                ptr::null()
+            } else {
+                let v = unsafe { CFDictionaryGetValue(dict, bounds_key) } as CFDictionaryRef;
+                unsafe { cf_release_if_non_null(bounds_key) };
+                v
+            };
             let bounds = if !bounds_dict.is_null() {
                 Rect::new(
                     dict_get_f64(bounds_dict, "X").unwrap_or(0.0).round() as i32,
@@ -675,12 +749,12 @@ impl DesktopDriver for MacOsAxDriver {
         let target = wins.into_iter().find(|w| w.id == window_id).ok_or_else(|| {
             TalonError::InvalidArgument(format!("macOS window {} not found", window_id))
         })?;
-        // Activate owning application via AppleScript System Events (requires Accessibility grant).
+        // Activate owning application via absolute `/usr/bin/osascript` (requires Accessibility grant).
         let script = format!(
             "tell application \"System Events\" to set frontmost of (first process whose unix id is {}) to true",
             target.pid
         );
-        let status = Command::new("osascript")
+        let status = Command::new("/usr/bin/osascript")
             .args(["-e", &script])
             .status()
             .map_err(|e| TalonError::Io(format!("osascript focus failed: {}", e)))?;
@@ -712,32 +786,46 @@ impl DesktopDriver for MacOsAxDriver {
             if !app_ax.is_null() {
                 let k_children = cf_str("AXChildren");
                 let mut children_ref: CFTypeRef = ptr::null();
-                let rc = unsafe {
-                    AXUIElementCopyAttributeValue(app_ax, k_children, &mut children_ref)
+                let rc = if k_children.is_null() {
+                    -1
+                } else {
+                    let r = unsafe {
+                        AXUIElementCopyAttributeValue(app_ax, k_children, &mut children_ref)
+                    };
+                    unsafe { cf_release_if_non_null(k_children) };
+                    r
                 };
-                unsafe { CFRelease(k_children) };
-                if rc == K_AX_ERROR_SUCCESS && !children_ref.is_null() {
+                if rc == K_AX_ERROR_SUCCESS
+                    && !children_ref.is_null()
+                    && unsafe { CFGetTypeID(children_ref) == CFArrayGetTypeID() }
+                {
                     let arr = children_ref as CFArrayRef;
                     let cnt = unsafe { CFArrayGetCount(arr) }.min(64);
                     for i in 0..cnt {
                         let elem = unsafe { CFArrayGetValueAtIndex(arr, i) } as AXUIElementRef;
+                        if elem.is_null() {
+                            continue;
+                        }
                         let k_role = cf_str("AXRole");
                         let k_title = cf_str("AXTitle");
                         let mut role_val: CFTypeRef = ptr::null();
                         let mut title_val: CFTypeRef = ptr::null();
                         unsafe {
-                            let _ = AXUIElementCopyAttributeValue(elem, k_role, &mut role_val);
-                            let _ = AXUIElementCopyAttributeValue(elem, k_title, &mut title_val);
-                            CFRelease(k_role);
-                            CFRelease(k_title);
+                            if !k_role.is_null() {
+                                let _ = AXUIElementCopyAttributeValue(elem, k_role, &mut role_val);
+                                cf_release_if_non_null(k_role);
+                            }
+                            if !k_title.is_null() {
+                                let _ =
+                                    AXUIElementCopyAttributeValue(elem, k_title, &mut title_val);
+                                cf_release_if_non_null(k_title);
+                            }
                         }
                         let role_s = cf_string_to_rust(role_val as CFStringRef);
                         let title_s = cf_string_to_rust(title_val as CFStringRef);
-                        if !role_val.is_null() {
-                            unsafe { CFRelease(role_val) };
-                        }
-                        if !title_val.is_null() {
-                            unsafe { CFRelease(title_val) };
+                        unsafe {
+                            cf_release_if_non_null(role_val);
+                            cf_release_if_non_null(title_val);
                         }
                         let (role, sensitive) = ax_role_to_ui_role(&role_s);
                         let cid = next_id;
@@ -755,9 +843,11 @@ impl DesktopDriver for MacOsAxDriver {
                             children: Vec::new(),
                         });
                     }
-                    unsafe { CFRelease(children_ref) };
+                    unsafe { cf_release_if_non_null(children_ref) };
+                } else {
+                    unsafe { cf_release_if_non_null(children_ref) };
                 }
-                unsafe { CFRelease(app_ax as CFTypeRef) };
+                unsafe { cf_release_if_non_null(app_ax as CFTypeRef) };
             }
 
             if children.is_empty() {
@@ -805,14 +895,17 @@ impl DesktopDriver for MacOsAxDriver {
     }
 
     fn clipboard_get(&self) -> Result<String, TalonError> {
-        let out = Command::new("pbpaste")
+        let out = Command::new("/usr/bin/pbpaste")
             .output()
             .map_err(|e| TalonError::Io(format!("pbpaste failed: {}", e)))?;
+        if !out.status.success() {
+            return Err(TalonError::Io("pbpaste exited non-zero".to_string()));
+        }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     fn clipboard_set(&self, text: &str) -> Result<(), TalonError> {
-        let mut child = Command::new("pbcopy")
+        let mut child = Command::new("/usr/bin/pbcopy")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -838,13 +931,17 @@ impl DesktopDriver for MacOsAxDriver {
                 "launch_app command must not be empty".to_string(),
             ));
         }
-        let child = Command::new(command)
+        let mut child = Command::new(command)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| TalonError::Io(format!("failed to launch '{}': {}", command, e)))?;
-        Ok(child.id())
+        let pid = child.id();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(pid)
     }
 }

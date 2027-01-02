@@ -9,7 +9,7 @@ use std::f64::consts::PI;
 use std::fmt;
 use std::ops::{Add, Mul, Sub};
 
-use crate::wav::{f32_to_i16, i16_to_f32};
+use crate::wav::{f32_to_i16, i16_to_f32, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
 
 /// Standard speech pre-emphasis coefficient (`y[n] = x[n] - 0.97 * x[n-1]`).
 pub const DEFAULT_PRE_EMPHASIS_COEFF: f32 = 0.97;
@@ -17,10 +17,13 @@ pub const DEFAULT_PRE_EMPHASIS_COEFF: f32 = 0.97;
 /// Minimum dBFS floor used for silent frames to avoid `-inf`.
 pub const MIN_DBFS: f64 = -100.0;
 
+/// Maximum permitted FFT length (prevents unbounded allocations on adversarial inputs).
+pub const MAX_FFT_SIZE: usize = 65_536;
+
 /// Errors returned by DSP routines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DspError {
-    /// FFT buffer length must be a non-zero power of two.
+    /// FFT buffer length must be a non-zero power of two within [`MAX_FFT_SIZE`].
     InvalidFftSize(usize),
     /// Invalid configuration parameter.
     InvalidConfig(&'static str),
@@ -30,7 +33,10 @@ impl fmt::Display for DspError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DspError::InvalidFftSize(n) => {
-                write!(f, "FFT length must be a non-zero power of two, got {n}")
+                write!(
+                    f,
+                    "FFT length must be a non-zero power of two <= {MAX_FFT_SIZE}, got {n}"
+                )
             }
             DspError::InvalidConfig(msg) => write!(f, "invalid DSP configuration: {msg}"),
         }
@@ -116,10 +122,10 @@ impl Mul for Complex {
 /// In-place iterative radix-2 decimation-in-time Cooley-Tukey Forward FFT.
 ///
 /// Computes `X[k] = sum_{n=0}^{N-1} x[n] * exp(-2*pi*i*k*n / N)`.
-/// Requires `buf.len()` to be a non-zero power of two.
+/// Requires `buf.len()` to be a non-zero power of two <= [`MAX_FFT_SIZE`].
 pub fn fft_in_place(buf: &mut [Complex]) -> Result<(), DspError> {
     let n = buf.len();
-    if n == 0 || !n.is_power_of_two() {
+    if n == 0 || !n.is_power_of_two() || n > MAX_FFT_SIZE {
         return Err(DspError::InvalidFftSize(n));
     }
     if n == 1 {
@@ -166,7 +172,7 @@ pub fn fft_in_place(buf: &mut [Complex]) -> Result<(), DspError> {
 /// In-place radix-2 Inverse FFT (`x[n] = (1/N) * sum X[k] * exp(+2*pi*i*k*n / N)`).
 pub fn ifft_in_place(buf: &mut [Complex]) -> Result<(), DspError> {
     let n = buf.len();
-    if n == 0 || !n.is_power_of_two() {
+    if n == 0 || !n.is_power_of_two() || n > MAX_FFT_SIZE {
         return Err(DspError::InvalidFftSize(n));
     }
     for c in buf.iter_mut() {
@@ -182,7 +188,7 @@ pub fn ifft_in_place(buf: &mut [Complex]) -> Result<(), DspError> {
 
 /// Computes the forward FFT of a real-valued slice, zero-padding (or truncating) to `fft_size`.
 pub fn real_fft_padded(signal: &[f32], fft_size: usize) -> Result<Vec<Complex>, DspError> {
-    if fft_size == 0 || !fft_size.is_power_of_two() {
+    if fft_size == 0 || !fft_size.is_power_of_two() || fft_size > MAX_FFT_SIZE {
         return Err(DspError::InvalidFftSize(fft_size));
     }
     let mut buf = vec![Complex::ZERO; fft_size];
@@ -203,21 +209,15 @@ pub fn power_spectrum(fft_bins: &[Complex]) -> Vec<f64> {
     fft_bins[..half].iter().map(|c| c.norm_sq()).collect()
 }
 
-/// Computes the one-sided magnitude spectrum `|X[k]|` for `k = 0..=N/2`.
-pub fn magnitude_spectrum(fft_bins: &[Complex]) -> Vec<f64> {
-    if fft_bins.is_empty() {
-        return Vec::new();
-    }
-    let half = fft_bins.len() / 2 + 1;
-    fft_bins[..half].iter().map(|c| c.norm()).collect()
-}
-
 /// Returns `(peak_bin, frequency_hz)` of the strongest non-DC bin in a Hann-windowed FFT.
 pub fn dominant_frequency_hz(signal: &[f32], sample_rate: u32) -> Option<(usize, f64)> {
-    if signal.len() < 4 || sample_rate == 0 {
+    if signal.len() < 4 || sample_rate == 0 || signal.len() > MAX_FFT_SIZE {
         return None;
     }
-    let fft_size = signal.len().next_power_of_two();
+    let fft_size = signal.len().checked_next_power_of_two()?;
+    if fft_size > MAX_FFT_SIZE {
+        return None;
+    }
     let win = hann_window(signal.len());
     let windowed: Vec<f32> = signal.iter().zip(win.iter()).map(|(&s, &w)| s * w).collect();
     let bins = real_fft_padded(&windowed, fft_size).ok()?;
@@ -255,17 +255,6 @@ pub fn hann_window(len: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Periodic Hann window: `w[n] = 0.5 * (1 - cos(2*pi*n / N))`, COLA for 50% overlap.
-pub fn hann_window_periodic(len: usize) -> Vec<f32> {
-    if len == 0 {
-        return Vec::new();
-    }
-    let denom = len as f64;
-    (0..len)
-        .map(|n| (0.5 * (1.0 - (2.0 * PI * (n as f64) / denom).cos())) as f32)
-        .collect()
-}
-
 /// Symmetric sine (`sqrt(Hann)`) window `w[n] = sin(pi * (n + 0.5) / N)`.
 ///
 /// Applying this window on both STFT analysis and synthesis with 50% overlap
@@ -281,13 +270,6 @@ pub fn sqrt_hann_window(len: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Applies an arbitrary window in-place to a frame.
-pub fn apply_window(frame: &mut [f32], window: &[f32]) {
-    for (s, &w) in frame.iter_mut().zip(window.iter()) {
-        *s *= w;
-    }
-}
-
 /// First-order high-pass pre-emphasis filter: `y[n] = x[n] - coeff * x[n - 1]`.
 ///
 /// Use [`DEFAULT_PRE_EMPHASIS_COEFF`] (`0.97`) for standard speech processing.
@@ -295,24 +277,34 @@ pub fn pre_emphasis(samples: &[f32], coeff: f32) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
+    let c = if coeff.is_finite() {
+        coeff.clamp(-0.9999, 0.9999)
+    } else {
+        0.0
+    };
     let mut out = Vec::with_capacity(samples.len());
     out.push(samples[0]);
     for i in 1..samples.len() {
-        out.push(samples[i] - coeff * samples[i - 1]);
+        out.push(samples[i] - c * samples[i - 1]);
     }
     out
 }
 
-/// Exact inverse of [`pre_emphasis`]: `y[n] = x[n] + coeff * y[n - 1]`.
+/// Exact inverse of [`pre_emphasis`]: `y[n] = x[n] + coeff * y[n - 1]` (pole clamped to `|coeff| < 1`).
 pub fn de_emphasis(samples: &[f32], coeff: f32) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
+    let c = if coeff.is_finite() {
+        coeff.clamp(-0.9999, 0.9999)
+    } else {
+        0.0
+    };
     let mut out = Vec::with_capacity(samples.len());
     let mut prev = samples[0];
     out.push(prev);
     for &x in &samples[1..] {
-        let y = x + coeff * prev;
+        let y = x + c * prev;
         out.push(y);
         prev = y;
     }
@@ -491,11 +483,16 @@ pub struct VadEngine {
 impl VadEngine {
     /// Creates a new `VadEngine` with the provided configuration.
     pub fn new(config: VadConfig) -> Result<Self, DspError> {
-        if config.sample_rate == 0 {
-            return Err(DspError::InvalidConfig("sample_rate must be non-zero"));
+        if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&config.sample_rate) {
+            return Err(DspError::InvalidConfig(
+                "sample_rate must be within 8000..=192000 Hz",
+            ));
         }
-        if config.frame_ms == 0 || config.hop_ms == 0 {
-            return Err(DspError::InvalidConfig("frame_ms and hop_ms must be non-zero"));
+        if config.frame_ms == 0 || config.frame_ms > 1000 || config.hop_ms == 0 || config.hop_ms > 1000
+        {
+            return Err(DspError::InvalidConfig(
+                "frame_ms and hop_ms must be within 1..=1000 ms",
+            ));
         }
         Ok(Self {
             config,
@@ -528,14 +525,20 @@ impl VadEngine {
 
     /// Computes frame-by-frame acoustic features and raw frame speech decisions.
     pub fn analyze_frames(&mut self, samples_f32: &[f32]) -> Vec<FrameMetrics> {
-        let frame_len =
-            ((self.config.sample_rate as usize) * self.config.frame_ms / 1000).max(16);
-        let hop_len = ((self.config.sample_rate as usize) * self.config.hop_ms / 1000).max(1);
+        let frame_len = (((self.config.sample_rate as u64) * (self.config.frame_ms as u64) / 1000)
+            as usize)
+            .clamp(16, MAX_FFT_SIZE);
+        let hop_len = (((self.config.sample_rate as u64) * (self.config.hop_ms as u64) / 1000)
+            as usize)
+            .max(1);
         if samples_f32.len() < frame_len {
             return Vec::new();
         }
 
-        let fft_size = frame_len.next_power_of_two();
+        let fft_size = frame_len
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_FFT_SIZE)
+            .min(MAX_FFT_SIZE);
         let window = hann_window(frame_len);
         let num_frames = (samples_f32.len() - frame_len) / hop_len + 1;
 
@@ -621,11 +624,6 @@ impl VadEngine {
                 rf.rms_db >= self.config.min_speech_db && snr_db >= self.config.energy_margin_db;
             let is_speech = energy_ok && tonal_ok && zcr_ok;
 
-            // Adaptive noise floor tracking:
-            // - On confirmed non-speech frames, track EMA toward frame RMS.
-            // - If broadband noise jumps up (high SFM or high ZCR), adapt faster upward so
-            //   fan spin-up is absorbed quickly without false triggers.
-            // - Never adapt upward during active speech frames.
             if !is_speech {
                 let rate = if rf.rms_db < noise_floor {
                     (self.config.noise_adapt_rate * 1.5).min(0.25)
@@ -639,9 +637,12 @@ impl VadEngine {
                 noise_floor = (0.98 * noise_floor + 0.02 * rf.rms_db).clamp(-90.0, -10.0);
             }
 
+            let time_ms = (idx as u64)
+                .saturating_mul(self.config.hop_ms as u64)
+                .min(u32::MAX as u64) as u32;
             metrics.push(FrameMetrics {
                 frame_index: idx,
-                time_ms: (idx * self.config.hop_ms) as u32,
+                time_ms,
                 rms_db: rf.rms_db,
                 zcr: rf.zcr,
                 sfm: rf.sfm,
@@ -679,7 +680,8 @@ impl VadEngine {
         let frame_ms = self.config.frame_ms as u32;
         let attack_req = self.config.attack_frames.max(1);
         let release_limit = self.config.release_frames.max(1);
-        let total_ms = ((pcm16.len() as u64) * 1000 / (self.config.sample_rate as u64)) as u32;
+        let total_ms = ((pcm16.len() as u64) * 1000 / (self.config.sample_rate as u64))
+            .min(u32::MAX as u64) as u32;
 
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum State {
@@ -718,7 +720,6 @@ impl VadEngine {
                             state = State::Speech;
                         }
                     } else {
-                        // Brief transient (e.g. keyboard click) failed sustained attack gate.
                         state = State::Silence;
                         attack_count = 0;
                     }
@@ -760,15 +761,20 @@ impl VadEngine {
 
         let mut segments = Vec::new();
         for (start_f, end_f) in raw_spans {
-            let core_start_ms = (start_f as u32) * hop_ms;
-            let core_end_ms = ((end_f as u32) * hop_ms + frame_ms).min(total_ms);
+            let core_start_ms = (start_f as u32).saturating_mul(hop_ms);
+            let core_end_ms = (end_f as u32)
+                .saturating_mul(hop_ms)
+                .saturating_add(frame_ms)
+                .min(total_ms);
             let core_dur = core_end_ms.saturating_sub(core_start_ms);
             if core_dur < self.config.min_segment_ms {
                 continue;
             }
 
             let start_ms = core_start_ms.saturating_sub(self.config.pre_pad_ms);
-            let end_ms = (core_end_ms + self.config.post_pad_ms).min(total_ms);
+            let end_ms = core_end_ms
+                .saturating_add(self.config.post_pad_ms)
+                .min(total_ms);
 
             let start_sample =
                 (((start_ms as u64) * (self.config.sample_rate as u64)) / 1000) as usize;
@@ -842,7 +848,11 @@ impl Default for DenoiseConfig {
 /// Cleans mono PCM16 audio via STFT Spectral Subtraction using non-speech frame noise estimation.
 pub fn denoise_pcm(pcm16: &[i16], sample_rate: u32) -> Vec<i16> {
     let cfg = DenoiseConfig {
-        sample_rate: if sample_rate == 0 { 16_000 } else { sample_rate },
+        sample_rate: if (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+            sample_rate
+        } else {
+            16_000
+        },
         ..DenoiseConfig::default()
     };
     denoise_pcm_with_config(pcm16, &cfg)
@@ -851,23 +861,27 @@ pub fn denoise_pcm(pcm16: &[i16], sample_rate: u32) -> Vec<i16> {
 /// Cleans mono PCM16 audio with explicit [`DenoiseConfig`] parameters.
 ///
 /// Estimates the average noise magnitude spectrum across non-speech frames identified
-/// by [`VadEngine`] (falling back to the lowest-energy 20% frames if no silence is detected),
-/// subtracts `alpha * noise_mag[k]` with floor clamping `beta * noise_mag[k]`, and
-/// reconstructs cleanly via 50% overlap-add with symmetric `sqrt(Hann)` analysis/synthesis windows.
+/// by [`VadEngine`] (falling back to the lowest-energy 20% interior frames if fewer than
+/// 2 non-speech frames exist), subtracts `alpha * noise_mag[k]` with floor clamping
+/// `beta * noise_mag[k]`, and reconstructs via streaming 50% overlap-add with symmetric
+/// `sqrt(Hann)` analysis/synthesis windows using `O(fft_size)` working memory.
 pub fn denoise_pcm_with_config(pcm16: &[i16], config: &DenoiseConfig) -> Vec<i16> {
     if pcm16.is_empty() {
         return Vec::new();
     }
-    let fft_size = if config.fft_size >= 64 && config.fft_size.is_power_of_two() {
+    let fft_size = if config.fft_size >= 64
+        && config.fft_size <= MAX_FFT_SIZE
+        && config.fft_size.is_power_of_two()
+    {
         config.fft_size
     } else {
         512
     };
     let hop = fft_size / 2;
-    let sr = if config.sample_rate == 0 {
-        16_000
-    } else {
+    let sr = if (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&config.sample_rate) {
         config.sample_rate
+    } else {
+        16_000
     };
 
     if pcm16.len() < fft_size {
@@ -891,87 +905,100 @@ pub fn denoise_pcm_with_config(pcm16: &[i16], config: &DenoiseConfig) -> Vec<i16
     let mut vad = VadEngine::new(vad_cfg).unwrap_or_else(|_| VadEngine::default_16khz());
     let (segments, _) = vad.detect_segments_with_metrics(pcm16);
 
-    // Compute STFT spectra and RMS energy for every frame.
-    let mut spectra: Vec<Vec<Complex>> = Vec::with_capacity(num_frames);
-    let mut frame_energies: Vec<f64> = Vec::with_capacity(num_frames);
-    let mut is_noise_frame: Vec<bool> = Vec::with_capacity(num_frames);
+    // Pass 1 (streaming): compute noise magnitude profile from non-speech frames + interior energies.
+    let mut noise_mag = vec![0.0f64; fft_size];
+    let mut noise_frame_count = 0usize;
+    let mut interior_energies: Vec<(usize, f64)> = Vec::new();
+    let mut buf = vec![Complex::ZERO; fft_size];
 
     for f_idx in 0..num_frames {
         let start = f_idx * hop;
-        let mut buf = vec![Complex::ZERO; fft_size];
+        let inside_body = start >= hop && (start + fft_size) <= (hop + pcm16.len());
+        if !inside_body {
+            continue;
+        }
+        let center_orig_sample = start;
+        let center_ms = ((center_orig_sample as u64) * 1000 / (sr as u64)).min(u32::MAX as u64) as u32;
+        let in_speech = segments
+            .iter()
+            .any(|seg| center_ms >= seg.start_ms && center_ms <= seg.end_ms);
+
         let mut energy = 0.0f64;
         for n in 0..fft_size {
             let x = padded[start + n];
             energy += x * x;
-            buf[n] = Complex::new(x * win[n], 0.0);
         }
-        let _ = fft_in_place(&mut buf);
+        interior_energies.push((f_idx, energy / (fft_size as f64)));
 
-        // Determine if this STFT frame lies completely outside all detected speech segments.
-        let center_orig_sample = (start + hop).saturating_sub(hop);
-        let center_ms = ((center_orig_sample as u64) * 1000 / (sr as u64)) as u32;
-        let in_speech = segments
-            .iter()
-            .any(|seg| center_ms >= seg.start_ms && center_ms <= seg.end_ms);
-        // Skip boundary zero-padded frames from noise estimation so the estimate isn't diluted.
-        let inside_body = start >= hop && (start + fft_size) <= (hop + pcm16.len());
-
-        is_noise_frame.push(!in_speech && inside_body);
-        frame_energies.push(energy / (fft_size as f64));
-        spectra.push(buf);
+        if !in_speech {
+            for n in 0..fft_size {
+                buf[n] = Complex::new(padded[start + n] * win[n], 0.0);
+            }
+            let _ = fft_in_place(&mut buf);
+            for (k, bin) in buf.iter().enumerate() {
+                noise_mag[k] += bin.norm();
+            }
+            noise_frame_count += 1;
+        }
     }
 
-    // Build noise magnitude spectrum profile from non-speech frames.
-    let mut noise_indices: Vec<usize> = is_noise_frame
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &is_n)| if is_n { Some(i) } else { None })
-        .collect();
-
-    // Fallback: if fewer than 2 non-speech frames exist, use the quietest 20% interior frames.
-    if noise_indices.len() < 2 {
-        let mut interior: Vec<(usize, f64)> = frame_energies
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| {
-                let start = i * hop;
-                start >= hop && (start + fft_size) <= (hop + pcm16.len())
-            })
-            .map(|(i, &e)| (i, e))
-            .collect();
-        interior.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let take_n = (interior.len() / 5).max(1).min(interior.len());
-        noise_indices = interior[..take_n].iter().map(|&(i, _)| i).collect();
-    }
-
-    let mut noise_mag = vec![0.0f64; fft_size];
-    if !noise_indices.is_empty() {
-        let inv_cnt = 1.0 / (noise_indices.len() as f64);
-        for &idx in &noise_indices {
-            for (k, bin) in spectra[idx].iter().enumerate() {
+    if noise_frame_count >= 2 {
+        let inv_cnt = 1.0 / (noise_frame_count as f64);
+        for slot in &mut noise_mag {
+            *slot *= inv_cnt;
+        }
+    } else if !interior_energies.is_empty() {
+        // Fallback: use the quietest 20% interior frames.
+        noise_mag.fill(0.0);
+        interior_energies.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let take_n = (interior_energies.len() / 5)
+            .max(1)
+            .min(interior_energies.len());
+        let inv_cnt = 1.0 / (take_n as f64);
+        for &(f_idx, _) in &interior_energies[..take_n] {
+            let start = f_idx * hop;
+            for n in 0..fft_size {
+                buf[n] = Complex::new(padded[start + n] * win[n], 0.0);
+            }
+            let _ = fft_in_place(&mut buf);
+            for (k, bin) in buf.iter().enumerate() {
                 noise_mag[k] += bin.norm() * inv_cnt;
             }
         }
+    } else {
+        noise_mag.fill(0.0);
     }
 
-    // Spectral subtraction + synthesis overlap-add.
-    let alpha = config.over_subtraction.max(0.0);
-    let beta = config.spectral_floor.clamp(0.0, 1.0);
+    // Pass 2 (streaming): spectral subtraction + synthesis overlap-add using single reusable FFT buffer.
+    let alpha = if config.over_subtraction.is_finite() {
+        config.over_subtraction.clamp(0.0, 20.0)
+    } else {
+        2.0
+    };
+    let beta = if config.spectral_floor.is_finite() {
+        config.spectral_floor.clamp(0.0, 1.0)
+    } else {
+        0.04
+    };
     let mut out_padded = vec![0.0f64; padded.len()];
 
-    for (f_idx, mut spec) in spectra.into_iter().enumerate() {
+    for f_idx in 0..num_frames {
+        let start = f_idx * hop;
+        for n in 0..fft_size {
+            buf[n] = Complex::new(padded[start + n] * win[n], 0.0);
+        }
+        let _ = fft_in_place(&mut buf);
         for k in 0..fft_size {
-            let mag = spec[k].norm();
+            let mag = buf[k].norm();
             if mag > 1e-12 {
                 let clean_mag = (mag - alpha * noise_mag[k]).max(beta * noise_mag[k]);
                 let gain = (clean_mag / mag).clamp(0.0, 1.0);
-                spec[k] = Complex::new(spec[k].re * gain, spec[k].im * gain);
+                buf[k] = Complex::new(buf[k].re * gain, buf[k].im * gain);
             }
         }
-        let _ = ifft_in_place(&mut spec);
-        let start = f_idx * hop;
+        let _ = ifft_in_place(&mut buf);
         for n in 0..fft_size {
-            out_padded[start + n] += spec[n].re * win[n];
+            out_padded[start + n] += buf[n].re * win[n];
         }
     }
 

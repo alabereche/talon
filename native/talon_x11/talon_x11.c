@@ -92,9 +92,14 @@ struct talon_x11_ctx {
  * ============================================================================ */
 
 static pthread_mutex_t        g_err_mutex    = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t         g_xthreads_once = PTHREAD_ONCE_INIT;
 static int                    g_open_count   = 0;
 static XErrorHandler          g_prev_handler = NULL;
 static _Thread_local talon_x11_ctx_t *g_tl_ctx = NULL;
+
+static void talon_init_xthreads(void) {
+    (void)XInitThreads();
+}
 
 static int talon_x11_error_handler(Display *dpy, XErrorEvent *ev) {
     if (g_tl_ctx != NULL && g_tl_ctx->dpy == dpy && ev != NULL) {
@@ -118,6 +123,9 @@ static void talon_err_leave(void) {
  * ============================================================================ */
 
 static int load_symbol(void *handle, const char *name, void *dst, size_t dst_size) {
+    if (dst_size != sizeof(void *)) {
+        return 0;
+    }
     void *sym = dlsym(handle, name);
     if (sym == NULL) {
         return 0;
@@ -128,9 +136,6 @@ static int load_symbol(void *handle, const char *name, void *dst, size_t dst_siz
 
 static void init_xtest(talon_x11_ctx_t *ctx) {
     void *h = dlopen("libXtst.so.6", RTLD_LAZY | RTLD_LOCAL);
-    if (h == NULL) {
-        h = dlopen("libXtst.so", RTLD_LAZY | RTLD_LOCAL);
-    }
     if (h == NULL) {
         return;
     }
@@ -346,6 +351,7 @@ static void restore_dyn_keys_locked(talon_x11_ctx_t *ctx) {
  * ============================================================================ */
 
 talon_x11_ctx_t *talon_x11_open(const char *display_name) {
+    (void)pthread_once(&g_xthreads_once, talon_init_xthreads);
     const char *dname = (display_name != NULL && display_name[0] != '\0') ? display_name : NULL;
     Display *dpy = XOpenDisplay(dname);
     if (dpy == NULL) {
@@ -384,6 +390,9 @@ talon_x11_ctx_t *talon_x11_open(const char *display_name) {
     }
     if (ctx->max_kc > 255) {
         ctx->max_kc = 255;
+    }
+    if (ctx->max_kc < ctx->min_kc) {
+        ctx->max_kc = ctx->min_kc;
     }
 
     init_xtest(ctx);
@@ -455,7 +464,9 @@ int talon_x11_capture_rgba(talon_x11_ctx_t *ctx,
     if (ctx == NULL || ctx->dpy == NULL || out_rgba == NULL || w == 0 || h == 0) {
         return -1;
     }
-    if (w > 32768u || h > 32768u) {
+    if (w > 16384u || h > 16384u ||
+        (uint64_t)w * (uint64_t)h > 67108864ULL ||
+        (uint64_t)w * (uint64_t)h > (uint64_t)(SIZE_MAX / 4u)) {
         return -1;
     }
 
@@ -498,10 +509,18 @@ int talon_x11_capture_rgba(talon_x11_ctx_t *ctx,
 
     ctx->last_error = 0;
     XImage *img = XGetImage(ctx->dpy, ctx->root, (int)cx0, (int)cy0, cw, ch, AllPlanes, ZPixmap);
-    if (img == NULL || ctx->last_error != 0) {
+    if (img == NULL || ctx->last_error != 0 || img->data == NULL ||
+        img->width < (int)cw || img->height < (int)ch || img->bytes_per_line <= 0) {
         if (img != NULL) {
             XDestroyImage(img);
         }
+        talon_err_leave();
+        return -1;
+    }
+
+    size_t min_src_stride = ((size_t)cw * (size_t)(img->bits_per_pixel > 0 ? img->bits_per_pixel : 0) + 7u) / 8u;
+    if ((size_t)img->bytes_per_line < min_src_stride) {
+        XDestroyImage(img);
         talon_err_leave();
         return -1;
     }
@@ -875,14 +894,15 @@ static int bind_dynamic_keysym(talon_x11_ctx_t *ctx,
     return 1;
 }
 
-static void track_auto_shift_add(talon_x11_ctx_t *ctx, uint32_t keysym) {
+static int track_auto_shift_add(talon_x11_ctx_t *ctx, uint32_t keysym) {
     for (int i = 0; i < TALON_MAX_SHIFT_TRACK; i++) {
         if (!ctx->shifted_keys[i].in_use) {
             ctx->shifted_keys[i].in_use = 1;
             ctx->shifted_keys[i].keysym = keysym;
-            return;
+            return 1;
         }
     }
+    return 0;
 }
 
 static int track_auto_shift_remove(talon_x11_ctx_t *ctx, uint32_t keysym) {
@@ -967,15 +987,13 @@ int talon_x11_key_sym(talon_x11_ctx_t *ctx, uint32_t keysym, int32_t is_press) {
                 if (shift_kc == 0) {
                     shift_kc = XKeysymToKeycode(ctx->dpy, XK_Shift_R);
                 }
-                if (shift_kc != 0) {
+                if (shift_kc != 0 && track_auto_shift_add(ctx, keysym)) {
                     emit_keycode(ctx, shift_kc, 1);
                     ctx->auto_shift_kc = shift_kc;
                     ctx->auto_shift_depth++;
-                    track_auto_shift_add(ctx, keysym);
                 }
-            } else if (ctx->auto_shift_depth > 0) {
+            } else if (ctx->auto_shift_depth > 0 && track_auto_shift_add(ctx, keysym)) {
                 ctx->auto_shift_depth++;
-                track_auto_shift_add(ctx, keysym);
             }
         }
 
@@ -1047,9 +1065,10 @@ static int read_window_title_locked(talon_x11_ctx_t *ctx, Window win, char *out_
     XTextProperty tp;
     memset(&tp, 0, sizeof(tp));
     ctx->last_error = 0;
-    if (XGetWMName(ctx->dpy, win, &tp) && ctx->last_error == 0 && tp.value != NULL) {
+    int got_wm_name = XGetWMName(ctx->dpy, win, &tp);
+    if (got_wm_name && ctx->last_error == 0 && tp.value != NULL) {
         if (tp.nitems > 0) {
-            if (tp.encoding == ctx->atom_utf8_string || tp.encoding == XA_STRING) {
+            if (tp.encoding == ctx->atom_utf8_string) {
                 copy_utf8_safe(out_buf, cap, tp.value, (size_t)tp.nitems);
             } else {
                 char **list = NULL;
@@ -1066,11 +1085,11 @@ static int read_window_title_locked(talon_x11_ctx_t *ctx, Window win, char *out_
                 }
             }
         }
-        XFree(tp.value);
-        return out_buf[0] != '\0' ? 1 : 0;
     }
-
-    return 0;
+    if (tp.value != NULL) {
+        XFree(tp.value);
+    }
+    return out_buf[0] != '\0' ? 1 : 0;
 }
 
 static uint32_t read_window_pid_locked(talon_x11_ctx_t *ctx, Window win) {
@@ -1086,8 +1105,9 @@ static uint32_t read_window_pid_locked(talon_x11_ctx_t *ctx, Window win) {
                                     &actual_type, &actual_format,
                                     &nitems, &bytes_after, &prop);
     if (status == Success && ctx->last_error == 0 && prop != NULL &&
-        actual_format == 32 && nitems >= 1) {
-        unsigned long raw = *(const unsigned long *)prop;
+        actual_type == XA_CARDINAL && actual_format == 32 && nitems >= 1) {
+        unsigned long raw = 0;
+        memcpy(&raw, prop, sizeof(raw));
         pid = (uint32_t)raw;
     }
     if (prop != NULL) {
@@ -1111,12 +1131,12 @@ static void read_window_class_locked(talon_x11_ctx_t *ctx, Window win, char *out
         if (chosen != NULL) {
             copy_utf8_safe(out_buf, cap, (const unsigned char *)chosen, strlen(chosen));
         }
-        if (ch.res_name != NULL) {
-            XFree(ch.res_name);
-        }
-        if (ch.res_class != NULL) {
-            XFree(ch.res_class);
-        }
+    }
+    if (ch.res_name != NULL) {
+        XFree(ch.res_name);
+    }
+    if (ch.res_class != NULL) {
+        XFree(ch.res_class);
     }
 }
 
@@ -1136,7 +1156,7 @@ static int window_has_identity_locked(talon_x11_ctx_t *ctx, Window win) {
 }
 
 static Window get_active_window_id_locked(talon_x11_ctx_t *ctx) {
-    /* 1. Try EWMH _NET_ACTIVE_WINDOW on root */
+    /* 1. Try EWMH _NET_ACTIVE_WINDOW */
     Atom actual_type = None;
     int actual_format = 0;
     unsigned long nitems = 0, bytes_after = 0;
@@ -1149,7 +1169,8 @@ static Window get_active_window_id_locked(talon_x11_ctx_t *ctx) {
                                     &nitems, &bytes_after, &prop);
     if (status == Success && ctx->last_error == 0 && prop != NULL &&
         actual_type == XA_WINDOW && actual_format == 32 && nitems >= 1) {
-        Window active = *(const Window *)prop;
+        Window active = None;
+        memcpy(&active, prop, sizeof(active));
         XFree(prop);
         if (active != None && active != ctx->root) {
             return active;
@@ -1259,12 +1280,13 @@ size_t talon_x11_list_windows(talon_x11_ctx_t *ctx,
                                     &nitems, &bytes_after, &prop);
     if (status == Success && ctx->last_error == 0 && prop != NULL &&
         actual_type == XA_WINDOW && actual_format == 32 && nitems > 0) {
-        const Window *wins = (const Window *)prop;
         for (unsigned long i = 0; i < nitems && count < max_wins; i++) {
-            if (wins[i] == None || wins[i] == ctx->root) {
+            Window w = None;
+            memcpy(&w, prop + (size_t)i * sizeof(Window), sizeof(Window));
+            if (w == None || w == ctx->root) {
                 continue;
             }
-            if (fill_window_info_locked(ctx, wins[i], active_id, &out_wins[count]) == 0) {
+            if (fill_window_info_locked(ctx, w, active_id, &out_wins[count]) == 0) {
                 count++;
             }
         }
@@ -1300,6 +1322,8 @@ size_t talon_x11_list_windows(talon_x11_ctx_t *ctx,
                 count++;
             }
         }
+    }
+    if (children != NULL) {
         XFree(children);
     }
 

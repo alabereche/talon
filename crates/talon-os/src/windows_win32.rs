@@ -8,10 +8,12 @@
 //! English support).
 
 #![cfg(target_os = "windows")]
+#![allow(clippy::upper_case_acronyms)]
 
 use std::ffi::c_void;
 use std::process::{Command, Stdio};
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use talon_core::{
@@ -516,23 +518,26 @@ fn uia_collect_window_children(hwnd: HWND, next_id: &mut u32) -> Vec<UiNode> {
                         std::mem::transmute(*el.vtable().add(43));
                     f(el.as_ptr(), &mut rc)
                 };
-                let w = rc.right - rc.left;
-                let h = rc.bottom - rc.top;
+                let w = rc.right.saturating_sub(rc.left);
+                let h = rc.bottom.saturating_sub(rc.top);
                 if hr_rc >= 0 && w >= 6 && h >= 6 {
                     let mut ctrl_type: i32 = 0;
-                    let _ = unsafe {
+                    let hr_ct = unsafe {
                         let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
                             std::mem::transmute(*el.vtable().add(21));
                         f(el.as_ptr(), &mut ctrl_type)
                     };
+                    if hr_ct < 0 {
+                        ctrl_type = 0;
+                    }
 
                     let mut bstr: *mut u16 = ptr::null_mut();
-                    let _ = unsafe {
+                    let hr_name = unsafe {
                         let f: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
                             std::mem::transmute(*el.vtable().add(23));
                         f(el.as_ptr(), &mut bstr)
                     };
-                    let name = if !bstr.is_null() {
+                    let name = if hr_name >= 0 && !bstr.is_null() {
                         let len = unsafe { SysStringLen(bstr) } as usize;
                         let s = if len > 0 {
                             let slice = unsafe { std::slice::from_raw_parts(bstr, len) };
@@ -549,23 +554,32 @@ fn uia_collect_window_children(hwnd: HWND, next_id: &mut u32) -> Vec<UiNode> {
                     let interactive = is_interactive_uia_control(ctrl_type);
                     if interactive || (!name.trim().is_empty() && w <= 1600 && h <= 400) {
                         let mut enabled: BOOL = 1;
-                        let _ = unsafe {
+                        let hr_en = unsafe {
                             let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> i32 =
                                 std::mem::transmute(*el.vtable().add(28));
                             f(el.as_ptr(), &mut enabled)
                         };
+                        if hr_en < 0 {
+                            enabled = 1;
+                        }
                         let mut focused: BOOL = 0;
-                        let _ = unsafe {
+                        let hr_foc = unsafe {
                             let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> i32 =
                                 std::mem::transmute(*el.vtable().add(26));
                             f(el.as_ptr(), &mut focused)
                         };
+                        if hr_foc < 0 {
+                            focused = 0;
+                        }
                         let mut is_pwd: BOOL = 0;
-                        let _ = unsafe {
+                        let hr_pwd = unsafe {
                             let f: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> i32 =
                                 std::mem::transmute(*el.vtable().add(35));
                             f(el.as_ptr(), &mut is_pwd)
                         };
+                        if hr_pwd < 0 {
+                            is_pwd = 0;
+                        }
 
                         let (role, sensitive) =
                             uia_control_type_to_role(ctrl_type, is_pwd != 0, &name);
@@ -646,7 +660,9 @@ extern "system" {
     fn GlobalAlloc(u_flags: UINT, dw_bytes: usize) -> HGLOBAL;
     fn GlobalFree(h_mem: HGLOBAL) -> HGLOBAL;
     fn GlobalLock(h_mem: HGLOBAL) -> *mut c_void;
+    fn GlobalSize(h_mem: HGLOBAL) -> usize;
     fn GlobalUnlock(h_mem: HGLOBAL) -> BOOL;
+    fn ExpandEnvironmentStringsW(lp_src: *const u16, lp_dst: *mut u16, n_size: DWORD) -> DWORD;
 }
 
 fn read_hwnd_text(hwnd: HWND) -> String {
@@ -681,8 +697,8 @@ fn hwnd_to_window_info(hwnd: HWND, fg: HWND) -> Option<WindowInfo> {
     if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
         return None;
     }
-    let w = rc.right - rc.left;
-    let h = rc.bottom - rc.top;
+    let w = rc.right.saturating_sub(rc.left);
+    let h = rc.bottom.saturating_sub(rc.top);
     if w <= 0 || h <= 0 {
         return None;
     }
@@ -802,6 +818,7 @@ impl WindowsWin32Driver {
     }
 
     fn clipboard_get_unlocked(&self) -> Result<Option<String>, TalonError> {
+        const MAX_CLIPBOARD_UTF16_UNITS: usize = 2 * 1024 * 1024; // 4 MiB UTF-16 cap
         if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
             return Err(TalonError::Io("Win32 OpenClipboard failed".to_string()));
         }
@@ -810,16 +827,19 @@ impl WindowsWin32Driver {
             if h.is_null() {
                 Ok(None)
             } else {
+                let byte_size = GlobalSize(h);
+                let max_units = (byte_size / std::mem::size_of::<u16>())
+                    .min(MAX_CLIPBOARD_UTF16_UNITS);
                 let ptr = GlobalLock(h) as *const u16;
-                if ptr.is_null() {
+                if ptr.is_null() || max_units == 0 {
+                    if !ptr.is_null() {
+                        GlobalUnlock(h);
+                    }
                     Ok(None)
                 } else {
-                    let mut len = 0usize;
-                    while *ptr.add(len) != 0 {
-                        len += 1;
-                    }
-                    let slice = std::slice::from_raw_parts(ptr, len);
-                    let text = String::from_utf16_lossy(slice);
+                    let raw = std::slice::from_raw_parts(ptr, max_units);
+                    let len = raw.iter().position(|&u| u == 0).unwrap_or(max_units);
+                    let text = String::from_utf16_lossy(&raw[..len]);
                     GlobalUnlock(h);
                     Ok(Some(text))
                 }
@@ -861,82 +881,6 @@ impl WindowsWin32Driver {
         };
         unsafe { CloseClipboard() };
         res
-    }
-
-    /// Fast, 100%-lossless Unicode paste for long texts (> 48 chars), preserving the user's
-    /// previous clipboard text automatically.
-    fn try_paste_text_unlocked(&self, text: &str) -> Result<(), TalonError> {
-        let saved = self.clipboard_get_unlocked().ok().flatten();
-        self.clipboard_set_unlocked(text)?;
-        std::thread::sleep(std::time::Duration::from_millis(10));
-
-        // Send Ctrl+V
-        let inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                u: INPUT_UNION {
-                    ki: KEYBDINPUT {
-                        w_vk: 0x11, // VK_CONTROL
-                        w_scan: 0,
-                        dw_flags: 0,
-                        time: 0,
-                        dw_extra_info: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                u: INPUT_UNION {
-                    ki: KEYBDINPUT {
-                        w_vk: 0x56, // 'V'
-                        w_scan: 0,
-                        dw_flags: 0,
-                        time: 0,
-                        dw_extra_info: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                u: INPUT_UNION {
-                    ki: KEYBDINPUT {
-                        w_vk: 0x56,
-                        w_scan: 0,
-                        dw_flags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dw_extra_info: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                u: INPUT_UNION {
-                    ki: KEYBDINPUT {
-                        w_vk: 0x11,
-                        w_scan: 0,
-                        dw_flags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dw_extra_info: 0,
-                    },
-                },
-            },
-        ];
-        let sent = unsafe {
-            SendInput(
-                inputs.len() as UINT,
-                inputs.as_ptr(),
-                std::mem::size_of::<INPUT>() as i32,
-            )
-        };
-        // Give the target app time to read CF_UNICODETEXT before restoring the prior clipboard.
-        std::thread::sleep(std::time::Duration::from_millis(45));
-        if let Some(prev) = saved {
-            let _ = self.clipboard_set_unlocked(&prev);
-        }
-        if sent as usize != inputs.len() {
-            return Err(TalonError::Io("Win32 SendInput Ctrl+V failed".to_string()));
-        }
-        Ok(())
     }
 }
 
@@ -1004,6 +948,10 @@ impl DesktopDriver for WindowsWin32Driver {
                 SRCCOPY,
             )
         };
+        // Per Win32 GDI rules, a bitmap must not be selected into a DC when passed to GetDIBits.
+        unsafe {
+            SelectObject(mem_dc, old);
+        }
 
         let mut bmi = BITMAPINFO::default();
         bmi.bmi_header.bi_size = std::mem::size_of::<BITMAPINFOHEADER>() as DWORD;
@@ -1031,7 +979,6 @@ impl DesktopDriver for WindowsWin32Driver {
         };
 
         unsafe {
-            SelectObject(mem_dc, old);
             DeleteObject(bmp);
             DeleteDC(mem_dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
@@ -1127,11 +1074,20 @@ impl DesktopDriver for WindowsWin32Driver {
         if clicks == 0 {
             return Ok(());
         }
+        let clamped_clicks = clicks.min(1_000) as i32;
         let (flags, delta) = match dir {
-            ScrollDirection::Up => (MOUSEEVENTF_WHEEL, WHEEL_DELTA * (clicks as i32)),
-            ScrollDirection::Down => (MOUSEEVENTF_WHEEL, -WHEEL_DELTA * (clicks as i32)),
-            ScrollDirection::Right => (MOUSEEVENTF_HWHEEL, WHEEL_DELTA * (clicks as i32)),
-            ScrollDirection::Left => (MOUSEEVENTF_HWHEEL, -WHEEL_DELTA * (clicks as i32)),
+            ScrollDirection::Up => (MOUSEEVENTF_WHEEL, WHEEL_DELTA.saturating_mul(clamped_clicks)),
+            ScrollDirection::Down => (
+                MOUSEEVENTF_WHEEL,
+                (-WHEEL_DELTA).saturating_mul(clamped_clicks),
+            ),
+            ScrollDirection::Right => {
+                (MOUSEEVENTF_HWHEEL, WHEEL_DELTA.saturating_mul(clamped_clicks))
+            }
+            ScrollDirection::Left => (
+                MOUSEEVENTF_HWHEEL,
+                (-WHEEL_DELTA).saturating_mul(clamped_clicks),
+            ),
         };
         let input = INPUT {
             r#type: INPUT_MOUSE,
@@ -1162,15 +1118,8 @@ impl DesktopDriver for WindowsWin32Driver {
             return Ok(());
         }
 
-        // Smart hybrid typing: long strings (> 48 chars) paste instantaneously via UTF-16
-        // clipboard (saving & restoring the user's previous clipboard), while short strings
-        // type character-by-character naturally with lossless pacing.
-        const HYBRID_PASTE_THRESHOLD_CHARS: usize = 48;
-        if text.chars().count() > HYBRID_PASTE_THRESHOLD_CHARS
-            && self.try_paste_text_unlocked(text).is_ok()
-        {
-            return Ok(());
-        }
+        // Always inject text directly via KEYEVENTF_UNICODE SendInput without touching the
+        // system clipboard (preventing secrets or typed input from leaking to clipboard history).
 
         let input_size = std::mem::size_of::<INPUT>() as i32;
         let send_vk = |vk: WORD| -> Result<(), TalonError> {
@@ -1345,14 +1294,16 @@ impl DesktopDriver for WindowsWin32Driver {
             out: Vec<WindowInfo>,
         }
         unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let state = &mut *(lparam as *mut EnumState);
-            if IsWindowVisible(hwnd) != 0 {
-                if let Some(info) = hwnd_to_window_info(hwnd, state.fg) {
-                    if !info.title.is_empty() {
-                        state.out.push(info);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let state = &mut *(lparam as *mut EnumState);
+                if IsWindowVisible(hwnd) != 0 {
+                    if let Some(info) = hwnd_to_window_info(hwnd, state.fg) {
+                        if !info.title.is_empty() {
+                            state.out.push(info);
+                        }
                     }
                 }
-            }
+            }));
             1
         }
         let mut state = EnumState {
@@ -1372,8 +1323,11 @@ impl DesktopDriver for WindowsWin32Driver {
 
     fn focus_window(&self, window_id: u64) -> Result<(), TalonError> {
         let hwnd = window_id as usize as HWND;
-        if hwnd.is_null() {
-            return Err(TalonError::InvalidArgument("invalid HWND 0".to_string()));
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return Err(TalonError::InvalidArgument(format!(
+                "invalid or closed HWND 0x{:X}",
+                window_id
+            )));
         }
         unsafe {
             ShowWindow(hwnd, SW_RESTORE);
@@ -1411,36 +1365,38 @@ impl DesktopDriver for WindowsWin32Driver {
             children: Vec<UiNode>,
         }
         unsafe extern "system" fn child_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let state = &mut *(lparam as *mut ChildEnum);
-            if IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
-            let mut rc = RECT::default();
-            if GetWindowRect(hwnd, &mut rc) == 0 {
-                return 1;
-            }
-            let w = rc.right - rc.left;
-            let h = rc.bottom - rc.top;
-            if w <= 0 || h <= 0 {
-                return 1;
-            }
-            let name = read_hwnd_text(hwnd);
-            let cls = read_hwnd_class(hwnd);
-            let (role, sensitive) = win32_class_to_role(&cls, &name);
-            let id = state.next_id;
-            state.next_id = state.next_id.saturating_add(1);
-            state.children.push(UiNode {
-                som_id: id,
-                node_id: format!("hwnd-{:x}", hwnd as usize),
-                role,
-                name: if name.is_empty() { cls } else { name },
-                value: None,
-                bounds: Rect::new(rc.left, rc.top, w, h),
-                enabled: IsWindowEnabled(hwnd) != 0,
-                focused: false,
-                sensitive,
-                children: Vec::new(),
-            });
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let state = &mut *(lparam as *mut ChildEnum);
+                if IsWindowVisible(hwnd) == 0 {
+                    return;
+                }
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc) == 0 {
+                    return;
+                }
+                let w = rc.right.saturating_sub(rc.left);
+                let h = rc.bottom.saturating_sub(rc.top);
+                if w <= 0 || h <= 0 {
+                    return;
+                }
+                let name = read_hwnd_text(hwnd);
+                let cls = read_hwnd_class(hwnd);
+                let (role, sensitive) = win32_class_to_role(&cls, &name);
+                let id = state.next_id;
+                state.next_id = state.next_id.saturating_add(1);
+                state.children.push(UiNode {
+                    som_id: id,
+                    node_id: format!("hwnd-{:x}", hwnd as usize),
+                    role,
+                    name: if name.is_empty() { cls } else { name },
+                    value: None,
+                    bounds: Rect::new(rc.left, rc.top, w, h),
+                    enabled: IsWindowEnabled(hwnd) != 0,
+                    focused: false,
+                    sensitive,
+                    children: Vec::new(),
+                });
+            }));
             1
         }
 
@@ -1622,7 +1578,7 @@ impl DesktopDriver for WindowsWin32Driver {
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(child) => return Ok(child.id()),
+            Ok(child) => Ok(child.id()),
             Err(first_err) if first_err.kind() == std::io::ErrorKind::NotFound => {
                 // 3. Resolve registered GUI apps (chrome.exe, msedge.exe, firefox.exe, etc.)
                 //    from Windows Registry App Paths (HKCU then HKLM) so we preserve the real PID!
@@ -1641,28 +1597,52 @@ impl DesktopDriver for WindowsWin32Driver {
                         })?;
                     return Ok(child.id());
                 }
-                return Err(TalonError::Io(format!(
+                Err(TalonError::Io(format!(
                     "failed to launch '{}': {} (checked PATH and Windows App Paths registry)",
                     trimmed, first_err
-                )));
+                )))
             }
-            Err(e) => {
-                return Err(TalonError::Io(format!(
-                    "failed to launch '{}': {}",
-                    trimmed, e
-                )));
-            }
+            Err(e) => Err(TalonError::Io(format!(
+                "failed to launch '{}': {}",
+                trimmed, e
+            ))),
         }
     }
 
     fn highlight_rect(&self, rect: Rect, duration_ms: u64) {
+        const MAX_ACTIVE_HIGHLIGHTS: usize = 2;
+        static ACTIVE_HIGHLIGHTS: AtomicUsize = AtomicUsize::new(0);
+
         if rect.w < 4 || rect.h < 4 || duration_ms == 0 {
             return;
         }
+        // Cap concurrent highlight threads to prevent thread/GDI exhaustion.
+        let mut prev = ACTIVE_HIGHLIGHTS.load(Ordering::Relaxed);
+        loop {
+            if prev >= MAX_ACTIVE_HIGHLIGHTS {
+                return;
+            }
+            match ACTIVE_HIGHLIGHTS.compare_exchange_weak(
+                prev,
+                prev + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev = cur,
+            }
+        }
+
+        struct HighlightGuard;
+        impl Drop for HighlightGuard {
+            fn drop(&mut self) {
+                ACTIVE_HIGHLIGHTS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
         let dur = duration_ms.clamp(80, 1500);
         // Draw 4 thin click-through border edge strips strictly OUTSIDE the target rect so
-        // ZERO overlay HWNDs ever overlap the interior of the target element (prevents
-        // WinUI 3 / WhatsApp / DirectComposition pointer-hit interference).
+        // no overlay HWND overlaps the interior of the target element.
         let pad = 3i32;
         let t = 3i32;
         let x = rect.x.saturating_sub(pad);
@@ -1678,6 +1658,7 @@ impl DesktopDriver for WindowsWin32Driver {
         ];
 
         std::thread::spawn(move || {
+            let _slot = HighlightGuard;
             const WS_POPUP: DWORD = 0x8000_0000;
             const WS_EX_TOPMOST: DWORD = 0x0000_0008;
             const WS_EX_TRANSPARENT: DWORD = 0x0000_0020;
@@ -1775,40 +1756,28 @@ fn extract_uri_scheme(s: &str) -> Option<String> {
 }
 
 fn is_safe_launch_uri_scheme(scheme: &str) -> bool {
-    matches!(
-        scheme,
-        "http"
-            | "https"
-            | "mailto"
-            | "whatsapp"
-            | "ms-settings"
-            | "steam"
-            | "spotify"
-            | "vscode"
-            | "discord"
-            | "tg"
-    )
+    matches!(scheme, "http" | "https" | "mailto")
 }
 
 fn shell_execute_open(target: &str, args: &[String]) -> Result<(), TalonError> {
+    if target.contains('\0') {
+        return Err(TalonError::InvalidArgument(
+            "launch target must not contain NUL bytes".to_string(),
+        ));
+    }
+    if !args.is_empty() {
+        return Err(TalonError::InvalidArgument(
+            "extra arguments are not permitted when launching a URI".to_string(),
+        ));
+    }
     let op_w: Vec<u16> = "open\0".encode_utf16().collect();
     let file_w: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-    let params_joined = args.join(" ");
-    let params_w: Vec<u16> = params_joined
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let params_ptr = if args.is_empty() {
-        ptr::null()
-    } else {
-        params_w.as_ptr()
-    };
     let res = unsafe {
         ShellExecuteW(
             ptr::null_mut(),
             op_w.as_ptr(),
             file_w.as_ptr(),
-            params_ptr,
+            ptr::null(),
             ptr::null(),
             SW_SHOWNORMAL,
         )
@@ -1825,8 +1794,8 @@ fn shell_execute_open(target: &str, args: &[String]) -> Result<(), TalonError> {
 }
 
 fn resolve_windows_app_path(command: &str) -> Option<String> {
-    // Only resolve bare filenames without directory separators.
-    if command.contains('\\') || command.contains('/') {
+    // Only resolve bare filenames without directory separators or NUL bytes.
+    if command.contains('\\') || command.contains('/') || command.contains('\0') {
         return None;
     }
     let mut candidates = Vec::with_capacity(2);
@@ -1840,7 +1809,8 @@ fn resolve_windows_app_path(command: &str) -> Option<String> {
             "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{}",
             exe
         );
-        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        // Prefer machine-wide HKLM registrations over per-user HKCU to avoid user-writable shadowing.
+        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
             if let Some(val) = read_reg_default_string(root, &subkey) {
                 let cleaned = val.trim().trim_matches('"').to_string();
                 if !cleaned.is_empty() && std::path::Path::new(&cleaned).exists() {
@@ -1853,6 +1823,9 @@ fn resolve_windows_app_path(command: &str) -> Option<String> {
 }
 
 fn read_reg_default_string(root: HKEY, subkey: &str) -> Option<String> {
+    const REG_SZ: DWORD = 1;
+    const REG_EXPAND_SZ: DWORD = 2;
+
     let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
     let mut hkey: HKEY = ptr::null_mut();
     let status = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
@@ -1871,7 +1844,7 @@ fn read_reg_default_string(root: HKEY, subkey: &str) -> Option<String> {
             &mut byte_len,
         )
     };
-    if q1 != 0 || byte_len == 0 || byte_len > 32_768 {
+    if q1 != 0 || byte_len == 0 || byte_len > 32_768 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
         unsafe {
             let _ = RegCloseKey(hkey);
         }
@@ -1891,17 +1864,33 @@ fn read_reg_default_string(root: HKEY, subkey: &str) -> Option<String> {
     unsafe {
         let _ = RegCloseKey(hkey);
     }
-    if q2 != 0 {
+    if q2 != 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
         return None;
     }
-    // REG_SZ (1) or REG_EXPAND_SZ (2), UTF-16LE
     let u16s: Vec<u16> = buf[..(byte_len as usize)]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .take_while(|&w| w != 0)
         .collect();
     if u16s.is_empty() {
-        None
+        return None;
+    }
+    if reg_type == REG_EXPAND_SZ {
+        let mut src = u16s;
+        src.push(0);
+        let needed = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), ptr::null_mut(), 0) };
+        if needed == 0 || needed > 32_768 {
+            return None;
+        }
+        let mut dst = vec![0u16; needed as usize];
+        let written = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), dst.as_mut_ptr(), needed) };
+        if written == 0 || written > needed {
+            return None;
+        }
+        let len = dst.iter().position(|&c| c == 0).unwrap_or(dst.len());
+        Some(String::from_utf16_lossy(&dst[..len]))
     } else {
         Some(String::from_utf16_lossy(&u16s))
     }

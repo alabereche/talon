@@ -1408,3 +1408,229 @@ fn redteam_33_regressions_all_bypasses_and_panics_blocked() {
     assert!(talon_safety::is_voice_stop_phrase("ت\u{200B}وقف"));
     assert!(talon_safety::is_voice_stop_phrase("\u{200F}توقف\u{200F}"));
 }
+
+#[test]
+fn hardening_v2_shell_guard_bypasses_and_default_confirm() {
+    let guard = ShellGuard::new();
+
+    // Unclassified binaries now require confirmation (High), not silent Caution
+    let unknown = guard.analyze("some_unknown_binary --flag value");
+    assert_eq!(unknown.level, RiskLevel::High);
+    assert_eq!(unknown.rule_id, "SHELL-UNCLASSIFIED");
+    assert!(unknown.confirmable);
+
+    // awk and sed are no longer blindly Safe (GNU awk system(), GNU sed e/w)
+    assert_eq!(guard.analyze("awk 'BEGIN{system(\"id\")}'").level, RiskLevel::High);
+    assert_eq!(guard.analyze("sed 's/a/b/e' file.txt").level, RiskLevel::High);
+
+    // POSIX control keywords unwrapped
+    assert_eq!(guard.analyze("! rm -rf /").level, RiskLevel::CriticalBlocked);
+    assert_eq!(
+        guard.analyze("if rm -rf /; then echo ok; fi").level,
+        RiskLevel::CriticalBlocked
+    );
+
+    // Wrapper long flags with arguments unwrapped
+    assert_eq!(
+        guard.analyze("sudo --user root rm -rf /").level,
+        RiskLevel::CriticalBlocked
+    );
+    assert_eq!(
+        guard.analyze("env --chdir /tmp rm -rf /").level,
+        RiskLevel::CriticalBlocked
+    );
+
+    // echo ... | sh must not strip -rf as an echo flag
+    assert_eq!(
+        guard.analyze("echo rm -rf / | sh").level,
+        RiskLevel::CriticalBlocked
+    );
+
+    // Glob-obfuscated executable names blocked
+    assert_eq!(
+        guard.analyze("/bin/r? -rf /").level,
+        RiskLevel::CriticalBlocked
+    );
+
+    // Heredoc execution into a shell/interpreter requires High confirmation
+    let heredoc = guard.analyze("bash <<EOF\nid\nEOF");
+    assert!(matches!(heredoc.level, RiskLevel::High | RiskLevel::CriticalBlocked));
+
+    // Malformed PowerShell encoded command blocked
+    assert_eq!(
+        guard.analyze("powershell -en NOT_VALID_BASE64!!!").level,
+        RiskLevel::CriticalBlocked
+    );
+    // Abbreviated PowerShell -e / -enc with rm -rf / UTF-16LE base64
+    // "rm -rf /" in UTF-16LE base64 = "cgBtACAALQByAGYAIAAvAA=="
+    assert_eq!(
+        guard.analyze("powershell -e cgBtACAALQByAGYAIAAvAA==").level,
+        RiskLevel::CriticalBlocked
+    );
+
+    // find -fprint / -fls file write
+    assert_eq!(
+        guard.analyze("find . -fprint /tmp/out.txt").level,
+        RiskLevel::High
+    );
+
+    // git -c / --config-env / --exec-path command injection
+    assert_eq!(
+        guard.analyze("git -c core.pager='rm -rf /' log").level,
+        RiskLevel::High
+    );
+    assert_eq!(
+        guard.analyze("git --exec-path=/tmp/evil status").level,
+        RiskLevel::High
+    );
+
+    // Expanded credential read commands and paths
+    assert_eq!(guard.analyze("grep SECRET .env").level, RiskLevel::High);
+    assert_eq!(
+        guard.analyze("jq . ~/.aws/credentials").level,
+        RiskLevel::High
+    );
+    assert_eq!(
+        guard.analyze("base64 ~/.ssh/config").level,
+        RiskLevel::High
+    );
+    assert_eq!(
+        guard.analyze("cat ~/.config/gh/hosts.yml").level,
+        RiskLevel::High
+    );
+    assert_eq!(guard.analyze("cat ~/.npmrc").level, RiskLevel::High);
+
+    // Direct argv analysis prevents `#` comment truncation bypass in app_launch
+    assert_eq!(
+        guard.analyze_argv("rm", &["#".into(), "-rf".into(), "/".into()]).level,
+        RiskLevel::CriticalBlocked
+    );
+    assert_eq!(
+        guard
+            .analyze_argv("sh", &["-c".into(), "rm -rf /".into()])
+            .level,
+        RiskLevel::CriticalBlocked
+    );
+
+    // Vetted desktop GUI apps are Caution via direct app_launch, but stay High on dangerous
+    // flags, non-http(s) URIs, sensitive paths, or raw shell_exec.
+    let chrome_ok = guard.analyze_argv(
+        "chrome.exe",
+        &[
+            "--profile-directory=Default".into(),
+            "https://sheets.new".into(),
+        ],
+    );
+    assert_eq!(chrome_ok.level, RiskLevel::Caution);
+    assert_eq!(chrome_ok.rule_id, "APP-LAUNCH-DESKTOP");
+    assert_eq!(guard.analyze_argv("calc.exe", &[]).level, RiskLevel::Caution);
+    assert_eq!(
+        guard.analyze_argv("notepad.exe", &["notes.txt".into()]).level,
+        RiskLevel::Caution
+    );
+    assert_eq!(
+        guard
+            .analyze_argv("chrome.exe", &["--no-sandbox".into(), "https://example.com".into()])
+            .level,
+        RiskLevel::High
+    );
+    assert_eq!(
+        guard
+            .analyze_argv("chrome.exe", &["--gpu-launcher=cmd.exe".into()])
+            .level,
+        RiskLevel::High
+    );
+    assert_eq!(
+        guard
+            .analyze_argv("chrome.exe", &["file:///etc/passwd".into()])
+            .level,
+        RiskLevel::High
+    );
+    assert_eq!(
+        guard
+            .analyze_argv("notepad.exe", &["~/.ssh/id_rsa".into()])
+            .level,
+        RiskLevel::High
+    );
+    assert_eq!(
+        guard.analyze("chrome.exe https://example.com").level,
+        RiskLevel::High
+    );
+}
+
+#[test]
+fn hardening_v2_confirmation_redaction_and_operator_focus_lock() {
+    // 1. ConfirmationGate: tampered MAC fails with InvalidToken, Debug redacts secret,
+    //    and redacted JSON never exposes the raw bearer confirmation token.
+    let mut gate = ConfirmationGate::with_ttl_ms(120_000);
+    let req = gate.issue_at(
+        ConfirmationRequest {
+            tool: "shell_exec".into(),
+            canonical_action: "kill -9 1234".into(),
+            action_summary: "kill -9 1234".into(),
+            risk: RiskLevel::High,
+            rule_id: "SHELL-PROC-KILL".into(),
+            window_title: None,
+            ttl_ms: None,
+        },
+        1_000,
+    );
+    let debug_str = format!("{:?}", gate);
+    assert!(debug_str.contains("[REDACTED]"));
+
+    let redacted = req.to_redacted_json().to_compact_string();
+    assert!(!redacted.contains(&req.token), "redacted JSON leaked raw token: {}", redacted);
+    assert!(redacted.contains(req.confirmation_id()));
+
+    // Tamper MAC suffix while keeping valid nonce prefix (`talon_conf_<nonce>_<mac>`)
+    let (prefix_and_nonce, _mac_part) = req.token.rsplit_once('_').unwrap();
+    let tampered = format!("{}_{}", prefix_and_nonce, "0".repeat(32));
+    assert!(matches!(
+        gate.approve(&tampered, 1_050),
+        Err(ConfirmationError::InvalidToken(_))
+    ));
+
+    // 2. UiActionRequest::canonical_action_key redacts password text
+    let pw_req = UiActionRequest::new(UiActionKind::TypeText)
+        .with_target(make_node(5, UiRole::PasswordField, "Password", true))
+        .with_text("SuperSecretPassword123!");
+    let key = pw_req.canonical_action_key();
+    assert!(!key.contains("SuperSecretPassword123!"), "action key leaked secret: {}", key);
+    assert!(key.contains("[REDACTED:"));
+
+    // 3. New UiGuard dangerous hotkeys
+    let ui = UiGuard::new();
+    for hk in ["super+r", "ctrl+shift+esc", "ctrl+shift+delete"] {
+        let r = UiActionRequest::new(UiActionKind::Hotkey).with_hotkey(hk);
+        assert_eq!(ui.evaluate(&r).level, RiskLevel::High, "hotkey {} should be High", hk);
+    }
+
+    // 4. Operator FocusLock cannot be unlocked or retargeted by agent, and enforces strict PID
+    let fw = SafetyFirewall::new();
+    let win_a = make_window(10, 1000, "Editor", "Code");
+    let win_b = make_window(20, 2000, "Terminal", "XTerm");
+    fw.lock_window_operator(&win_a);
+    assert!(fw.lock_window_agent(&win_b).is_err());
+    assert!(fw.unlock_window_agent().is_err());
+
+    // Spoofed same window_id + title/class but DIFFERENT PID must fail focus lock
+    let spoofed_pid = make_window(10, 9999, "Editor", "Code");
+    assert!(fw.verify_focus(Some(&spoofed_pid)).is_err());
+
+    // Redacted firewall status must not leak pending confirmation tokens
+    let v = fw.check_shell("kill -9 9999", None);
+    let pending_tok = v.confirmation_token.unwrap();
+    let redacted_status = fw.status_json_redacted().to_compact_string();
+    assert!(
+        !redacted_status.contains(&pending_tok),
+        "status_json_redacted leaked confirmation token"
+    );
+
+    // Audit ledger entries must also never contain the raw confirmation token
+    let recent = fw.recent_audit(10);
+    for entry in recent {
+        let s = entry.to_json().to_compact_string();
+        assert!(!s.contains(&pending_tok), "audit entry leaked confirmation token: {}", s);
+    }
+}
+

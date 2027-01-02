@@ -300,17 +300,8 @@ pub fn key_name_to_keysym(name: &str) -> Result<u32, TalonError> {
     Ok(sym)
 }
 
-/// Checks whether a desktop AT-SPI2 accessibility bus address is advertised in the environment.
-pub fn detect_atspi_bus() -> Option<String> {
-    env::var("AT_SPI_BUS_ADDRESS")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            env::var("DBUS_SESSION_BUS_ADDRESS")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-}
+/// Maximum clipboard payload read back from `xclip -o` (4 MiB OOM guard).
+const MAX_XCLIP_READ_BYTES: usize = 4 * 1024 * 1024;
 
 /// Thread-safe native Linux X11 desktop automation driver.
 pub struct LinuxX11Driver {
@@ -417,14 +408,21 @@ impl LinuxX11Driver {
             Err(_) => return false,
         };
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
+        // Write stdin on a helper thread so a stalled X server cannot deadlock the caller.
+        let writer = child.stdin.take().map(|mut stdin| {
+            let payload = text.as_bytes().to_vec();
+            thread::spawn(move || {
+                let _ = stdin.write_all(&payload);
+            })
+        });
 
-        // Parent `xclip -i` exits quickly once stdin closes (forking background selection owner).
-        wait_child_timeout(&mut child, Duration::from_millis(400))
+        let ok = wait_child_timeout(&mut child, Duration::from_millis(500))
             .map(|status| status.success())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if let Some(w) = writer {
+            let _ = w.join();
+        }
+        ok
     }
 
     fn run_xclip_get(&self) -> Option<String> {
@@ -438,18 +436,19 @@ impl LinuxX11Driver {
         }
 
         let mut child = cmd.spawn().ok()?;
-        let mut stdout = child.stdout.take()?;
+        let stdout = child.stdout.take()?;
 
-        // Drain stdout on a short-lived reader thread so large clipboard contents never fill the pipe.
+        // Drain stdout up to MAX_XCLIP_READ_BYTES on a helper thread to avoid OOM or pipe deadlock.
         let reader = thread::spawn(move || {
+            let mut limited = stdout.take(MAX_XCLIP_READ_BYTES as u64);
             let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
+            let _ = limited.read_to_end(&mut buf);
             buf
         });
 
-        let status = wait_child_timeout(&mut child, Duration::from_millis(400))?;
+        let status = wait_child_timeout(&mut child, Duration::from_millis(500));
         let bytes = reader.join().ok()?;
-        if status.success() {
+        if status.is_some_and(|s| s.success()) {
             Some(String::from_utf8_lossy(&bytes).into_owned())
         } else {
             None
@@ -806,9 +805,7 @@ impl DesktopDriver for LinuxX11Driver {
     }
 
     fn ui_tree(&self, window_id: Option<u64>) -> Result<Vec<UiNode>, TalonError> {
-        // Live EWMH windows + C11 vision-box hybrid introspection so `ui_tree()`
-        // always yields structured `UiNode` elements even on bare Xvfb without AT-SPI2.
-        let _atspi_bus = detect_atspi_bus();
+        // Live EWMH windows + C11 vision-box hybrid introspection.
         let (sw, sh) = self.screen_size()?;
         let screen_rect = Rect::new(0, 0, sw as i32, sh as i32);
 
@@ -982,9 +979,13 @@ impl DesktopDriver for LinuxX11Driver {
         if !self.display.is_empty() {
             cmd.env("DISPLAY", &self.display);
         }
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             TalonError::Io(format!("failed to launch '{}': {}", command, e))
         })?;
-        Ok(child.id())
+        let pid = child.id();
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(pid)
     }
 }

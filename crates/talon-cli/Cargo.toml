@@ -3,7 +3,7 @@ name = "talon-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "TALON Universal Computer-Use MCP Server, Mission Control Studio, Demo, Audit Verifier, and Benchmark CLI"
+description = "TALON Computer-Use MCP Server, Control Center, Demo, Audit Verifier, and Benchmark CLI."
 
 [[bin]]
 name = "talon"

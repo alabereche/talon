@@ -1,13 +1,13 @@
-﻿<#
+<#
 .SYNOPSIS
-    TALON v0.1.0 — Automated Production Windows x64 EXE Builder & Packager
+    TALON — Automated Windows x64 EXE Builder & Packager
 .DESCRIPTION
-    1. Automatically discovers Visual Studio Build Tools via vswhere.exe and imports
-       vcvars64.bat (cl.exe, lib.exe, rc.exe) so C11 Native Vision + Multi-Res Icon +
-       PerMonitorV2 DPI Manifest are compiled and embedded automatically.
-    2. Verifies Rust/Cargo toolchain (zero external crates; builds 100% offline!).
+    1. Discovers Visual Studio Build Tools via vswhere.exe and imports vcvars64.bat
+       (cl.exe, lib.exe, rc.exe) so C11 Native Vision + Icon + PerMonitorV2 DPI Manifest
+       are compiled and embedded automatically.
+    2. Verifies Rust/Cargo toolchain (zero external crates; builds offline).
     3. Compiles optimized release binary `talon.exe`, runs full verification suite,
-       and packages a clean portable distribution folder `dist\TALON-v0.1.0-win64\`.
+       and packages a portable distribution folder `dist\TALON-v<version>-win64\`.
 .PARAMETER SkipTests
     Skip `cargo test` for faster rebuilds.
 .PARAMETER InstallMcp
@@ -22,6 +22,14 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
+
+$cargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
+$verMatch = [regex]::Match($cargoToml, '(?m)^\s*version\s*=\s*"([^"]+)"')
+if (-not $verMatch.Success) {
+    throw "Could not determine workspace version from Cargo.toml"
+}
+$Version = $verMatch.Groups[1].Value
+$VersionTag = "v$Version"
 
 function Write-Step([string]$Msg) {
     Write-Host ""
@@ -68,22 +76,22 @@ function Import-MsvcEnvironment {
     }
 
     if (Get-Command cl.exe -ErrorAction SilentlyContinue) {
-        Write-Host "[OK] Native C11 MSVC acceleration + Win32 .ico/.manifest embedding ENABLED!" -ForegroundColor Green
+        Write-Host "[OK] Native C11 MSVC acceleration + Win32 .ico/.manifest embedding enabled." -ForegroundColor Green
         return $true
     }
     return $false
 }
 
 Write-Host "========================================================================" -ForegroundColor Cyan
-Write-Host "  TALON v0.1.0 -- Professional Windows x64 Release Pipeline" -ForegroundColor White
-Write-Host "  Zero External Dependencies | Rust + C11 | PerMonitorV2 2K/4K Ready" -ForegroundColor DarkGray
+Write-Host "  TALON $VersionTag -- Windows x64 Build & Package Pipeline" -ForegroundColor White
+Write-Host "  Zero External Crates | Rust + C11 | PerMonitorV2 DPI-Aware" -ForegroundColor DarkGray
 Write-Host "========================================================================" -ForegroundColor Cyan
 
 Write-Step "1/5 Checking Rust toolchain"
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Write-Host "[ERROR] Rust (cargo) is not installed on this machine." -ForegroundColor Red
     Write-Host "        Install Rust from: https://win.rustup.rs/x86_64" -ForegroundColor Yellow
-    Write-Host "        Then re-run build-windows.bat!" -ForegroundColor Yellow
+    Write-Host "        Then re-run build-windows.bat." -ForegroundColor Yellow
     exit 1
 }
 $rustcVer = & rustc --version
@@ -118,8 +126,8 @@ if (-not $SkipTests) {
 & $exePath demo --backend virtual
 & $exePath bench
 
-Write-Step "5/5 Packaging portable distribution (dist\TALON-v0.1.0-win64)"
-$distDir = Join-Path $RepoRoot "dist\TALON-v0.1.0-win64"
+Write-Step "5/5 Packaging portable distribution (dist\TALON-$VersionTag-win64)"
+$distDir = Join-Path $RepoRoot "dist\TALON-$VersionTag-win64"
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
 $distExe = Join-Path $distDir "talon.exe"
@@ -130,7 +138,7 @@ if (Test-Path $oldExe) {
 try {
     Copy-Item -Force $exePath $distExe -ErrorAction Stop
 } catch [System.IO.IOException] {
-    Write-Host "[INFO] Existing talon.exe is in use; rotating to talon.exe.old for seamless upgrade..." -ForegroundColor Yellow
+    Write-Host "[INFO] Existing talon.exe is in use; rotating to talon.exe.old for upgrade..." -ForegroundColor Yellow
     Move-Item -Force $distExe $oldExe
     Copy-Item -Force $exePath $distExe
 }
@@ -146,55 +154,52 @@ if (Test-Path (Join-Path $RepoRoot "assets\talon-operator-rule.md")) {
 }
 Copy-Item -Force (Join-Path $RepoRoot "scripts\install-antigravity-mcp.ps1") (Join-Path $distDir "install-antigravity-mcp.ps1")
 
-$distExe = (Join-Path $distDir "talon.exe")
-$escapedExe = $distExe.Replace("\", "\\")
-
-# Write pre-configured Antigravity mcp_config.json snippet
+# Write portable MCP config template (run Install-Antigravity-MCP.bat to populate your local path)
 @"
 {
   "mcpServers": {
     "talon": {
-      "command": "$escapedExe",
+      "command": "C:\\Path\\To\\TALON\\talon.exe",
       "args": ["mcp", "--backend", "auto", "--policy", "senior"]
     }
   }
 }
 "@ | Set-Content -Encoding UTF8 (Join-Path $distDir "antigravity-mcp-config.json")
 
-# Write 1-click Mission Control launcher
+# Write Control Center launcher (prints the per-session tokenized URL to open in your browser)
 @"
 @echo off
-title TALON Mission Control Studio
+title TALON Control Center
 cd /d "%~dp0"
-start "" "http://127.0.0.1:7788/"
+echo Starting TALON Control Center... Open the tokenized URL printed below in your browser.
 "%~dp0talon.exe" serve --backend auto --policy senior --host 127.0.0.1 --port 7788 --audit-log "%~dp0talon_audit.jsonl"
 pause
-"@ | Set-Content -Encoding ASCII (Join-Path $distDir "Start-Mission-Control.bat")
+"@ | Set-Content -Encoding ASCII (Join-Path $distDir "Start-Control-Center.bat")
 
-# Write 1-click Antigravity MCP installer wrapper
+# Write Antigravity MCP installer wrapper
 @"
 @echo off
-title TALON - Connect to Antigravity MCP
+title TALON - Register Antigravity MCP
 cd /d "%~dp0"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-antigravity-mcp.ps1" -TalonExe "%~dp0talon.exe"
 pause
 "@ | Set-Content -Encoding ASCII (Join-Path $distDir "Install-Antigravity-MCP.bat")
 
-# Also generate a clean release ZIP of the portable Windows bundle
-$distZip = Join-Path $RepoRoot "dist\TALON-v0.1.0-win64.zip"
+# Generate portable Windows release ZIP
+$distZip = Join-Path $RepoRoot "dist\TALON-$VersionTag-win64.zip"
 if (Test-Path $distZip) { Remove-Item -Force $distZip }
 $zipItems = Get-ChildItem -Path $distDir -File | Where-Object { $_.Extension -ne ".old" } | Select-Object -ExpandProperty FullName
 Compress-Archive -Path $zipItems -DestinationPath $distZip -CompressionLevel Optimal
 
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Green
-Write-Host "  TALON WINDOWS BUILD COMPLETE!" -ForegroundColor Green
+Write-Host "  TALON WINDOWS BUILD COMPLETE" -ForegroundColor Green
 Write-Host "  Executable : $distExe ($exeSizeMb MB)" -ForegroundColor White
 Write-Host "  Bundle ZIP : $distZip" -ForegroundColor White
 Write-Host "  C11 Native : $hasMsvc" -ForegroundColor White
 Write-Host "  Next Steps :" -ForegroundColor Cyan
-Write-Host "    1) Double-click 'Start-Mission-Control.bat' to launch the Live HUD" -ForegroundColor White
-Write-Host "    2) Double-click 'Install-Antigravity-MCP.bat' to wire Antigravity!" -ForegroundColor White
+Write-Host "    1) Run 'Start-Control-Center.bat' and open the printed tokenized URL" -ForegroundColor White
+Write-Host "    2) Run 'Install-Antigravity-MCP.bat' to register TALON in Antigravity" -ForegroundColor White
 Write-Host "========================================================================" -ForegroundColor Green
 
 if ($InstallMcp) {

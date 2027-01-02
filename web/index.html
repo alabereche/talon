@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
-  <meta name="description" content="TALON Mission Control Studio — Safe Vision + Accessibility Computer-Use MCP Platform">
-  <title>TALON | Mission Control Studio</title>
+  <meta name="description" content="TALON Control Center — Desktop Automation &amp; Safety Firewall MCP Server">
+  <title>TALON | Control Center</title>
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="stylesheet" href="./styles.css">
 </head>
@@ -39,9 +39,9 @@
         <div class="brand-copy">
           <div class="brand-title-row">
             <h1 class="brand-title">TALON</h1>
-            <span id="app-version" class="chip chip-mono">v0.1.0</span>
+            <span id="app-version" class="chip chip-mono">v0.2.0</span>
           </div>
-          <span class="brand-subtitle" data-i18n="brand_subtitle">MISSION CONTROL STUDIO</span>
+          <span class="brand-subtitle" data-i18n="brand_subtitle">CONTROL CENTER</span>
         </div>
 
         <span id="ws-badge" class="status-pill status-syncing" role="status">
@@ -92,7 +92,7 @@
         <button type="button" id="focus-lock-pill" class="focus-pill" aria-pressed="false">
           <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
             <rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/>
-            <path id="focus-lock-shackle" d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>
+            <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>
           </svg>
           <span id="focus-lock-text" class="truncate" data-i18n="focus_unlocked">Unlocked</span>
         </button>
@@ -102,7 +102,6 @@
           <select id="policy-mode-select" class="hud-select" aria-label="Safety Policy Mode">
             <option value="SeniorGuard" data-i18n="mode_senior">SeniorGuard</option>
             <option value="StrictReadOnly" data-i18n="mode_readonly">StrictReadOnly</option>
-            <option value="PermissiveAuditOnly" data-i18n="mode_permissive">PermissiveAuditOnly</option>
           </select>
         </div>
 
@@ -134,6 +133,16 @@
         </div>
       </div>
       <button type="button" id="kill-banner-reset" class="btn-reset-kill" data-i18n="kill_banner_reset">Reset Kill-Switch</button>
+    </div>
+
+    <div id="auth-banner" class="kill-banner" role="alert" aria-live="polite" hidden>
+      <div class="kill-banner-content">
+        <div class="kill-banner-copy">
+          <strong class="kill-banner-title" data-i18n="auth_banner_title">SESSION AUTHENTICATION REQUIRED</strong>
+          <span class="kill-banner-reason" data-i18n="auth_banner_desc">Open the tokenized URL printed by `talon serve` or enter the session bearer token.</span>
+        </div>
+      </div>
+      <button type="button" id="auth-banner-enter" class="btn-reset-kill" data-i18n="auth_banner_btn">Enter Token</button>
     </div>
 
     <!-- ===================================================================
@@ -257,7 +266,7 @@
 
           <div id="viewport-feedback" class="feedback-strip feedback-idle" role="status" aria-live="polite">
             <span class="feedback-dot" aria-hidden="true"></span>
-            <span id="viewport-feedback-text" class="feedback-text" data-i18n="feedback_ready">Ready — Every click and keystroke is guarded by Senior Safety Firewall.</span>
+            <span id="viewport-feedback-text" class="feedback-text" data-i18n="feedback_ready">Ready — Every click and keystroke is guarded by the Safety Firewall.</span>
           </div>
         </div>
       </section>
@@ -322,7 +331,7 @@
               <!-- Live Security Metrics -->
               <section class="sub-card">
                 <div class="sub-card-head">
-                  <h3 id="safety-metrics-title" class="sub-card-title" data-i18n="safety_metrics_title">Senior Safety Firewall Telemetry</h3>
+                  <h3 id="safety-metrics-title" class="sub-card-title" data-i18n="safety_metrics_title">Safety Firewall Telemetry</h3>
                   <span id="safety-total-checks" class="chip chip-mono">0 checks</span>
                 </div>
                 <div class="metrics-grid">
@@ -550,7 +559,7 @@
               <!-- Direct MCP Tool Playground -->
               <section class="sub-card">
                 <div class="sub-card-head">
-                  <h3 id="mcp-playground-title" class="sub-card-title" data-i18n="mcp_playground_title">MCP Tool Playground (22 Tools)</h3>
+                  <h3 id="mcp-playground-title" class="sub-card-title" data-i18n="mcp_playground_title">MCP Tool Playground (25 Tools)</h3>
                   <span id="playground-latency" class="chip chip-mono tabular-nums">—</span>
                 </div>
                 <form id="mcp-playground-form" class="playground-form">

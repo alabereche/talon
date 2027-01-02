@@ -405,7 +405,7 @@ impl KillSwitch {
 
 /// Checks whether a spoken transcript expresses an immediate stop/kill-switch intent in Arabic or English.
 pub fn is_voice_stop_phrase(transcript: &str) -> bool {
-    let norm = normalize_voice_text(transcript);
+    let norm = crate::ui_guard::normalize_bilingual_text(transcript);
     if norm.is_empty() {
         return false;
     }
@@ -452,50 +452,4 @@ pub fn is_voice_stop_phrase(transcript: &str) -> bool {
     }
 
     false
-}
-
-fn normalize_voice_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut last_space = true;
-    for ch in input.chars() {
-        // Strip Arabic diacritics (tashkeel), tatweel, soft hyphen, ALM, and zero-width/BiDi marks.
-        if matches!(
-            ch,
-            '\u{00AD}'
-                | '\u{0610}'..='\u{061A}'
-                | '\u{061C}'
-                | '\u{0640}'
-                | '\u{064B}'..='\u{065F}'
-                | '\u{0670}'
-                | '\u{06D6}'..='\u{06ED}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        ) {
-            continue;
-        }
-        let mapped = match ch {
-            'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
-            'ة' => 'ه',
-            'ى' | 'ئ' => 'ي',
-            'ؤ' => 'و',
-            c if c.is_ascii_alphanumeric() => c.to_ascii_lowercase(),
-            c if c.is_alphabetic() => c,
-            _ => ' ',
-        };
-        if mapped == ' ' {
-            if !last_space {
-                out.push(' ');
-                last_space = true;
-            }
-        } else {
-            out.push(mapped);
-            last_space = false;
-        }
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out
 }

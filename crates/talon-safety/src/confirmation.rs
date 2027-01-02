@@ -5,18 +5,23 @@
 //! verification to bind every confirmation token strictly to:
 //! - The exact `(tool, canonical_action)` SHA-256 fingerprint
 //! - A short-lived expiration timestamp (default 120 seconds)
-//! - Single-use consumption (replay-proof!)
-//! - Explicit out-of-band human approval (via MCP `safety_confirm` or Live Control Center UI)
+//! - Single-use consumption (replay-resistant)
+//! - Explicit out-of-band human approval via the authenticated Control Center UI/operator API
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use talon_core::audit::now_unix_ms;
-use talon_core::crypto::{ct_eq, hex_decode, hex_encode, hmac_sha256, os_random_bytes, Sha256};
+use talon_core::crypto::{
+    ct_eq, hex_decode, hex_encode, hmac_sha256, os_random_bytes, zeroize_bytes, Sha256,
+};
 use talon_core::{JsonValue, RiskLevel};
 
 /// Default TTL for pending confirmation requests (120 seconds).
 pub const DEFAULT_CONFIRMATION_TTL_MS: u64 = 120_000;
+
+/// Maximum active pending confirmations stored simultaneously (prevents memory DoS).
+const MAX_PENDING_CONFIRMATIONS: usize = 256;
 
 /// Maximum number of consumed/rejected token digests remembered for explicit replay diagnostics.
 const MAX_REMEMBERED_TOKENS: usize = 2048;
@@ -51,7 +56,8 @@ pub struct ConfirmationRequest {
     pub ttl_ms: Option<u64>,
 }
 
-/// Single pending confirmation item inspectable by both MCP clients and the Control Center UI.
+/// Single pending confirmation item inspectable by the operator Control Center UI
+/// and (in redacted form) by MCP clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingConfirmation {
     pub token: String,
@@ -73,9 +79,40 @@ impl PendingConfirmation {
         now_ms > self.expires_ms
     }
 
+    /// Returns the non-secret public confirmation ID (24-char nonce hex) without exposing the MAC.
+    pub fn confirmation_id(&self) -> &str {
+        self.token
+            .strip_prefix(TOKEN_PREFIX)
+            .and_then(|rest| rest.split_once('_').map(|(nonce, _)| nonce))
+            .unwrap_or("")
+    }
+
+    /// Full JSON representation for the authenticated operator Control Center UI.
     pub fn to_json(&self) -> JsonValue {
         JsonValue::obj([
+            ("confirmation_id", JsonValue::from(self.confirmation_id())),
             ("token", JsonValue::from(self.token.as_str())),
+            ("action_summary", JsonValue::from(self.action_summary.as_str())),
+            ("tool", JsonValue::from(self.tool.as_str())),
+            ("risk", self.risk.to_json()),
+            ("window_title", JsonValue::from(self.window_title.clone())),
+            ("rule_id", JsonValue::from(self.rule_id.as_str())),
+            ("created_ms", JsonValue::from(self.created_ms)),
+            ("expires_ms", JsonValue::from(self.expires_ms)),
+            ("approved", JsonValue::from(self.approved)),
+            ("rejected", JsonValue::from(self.rejected)),
+            (
+                "action_fingerprint",
+                JsonValue::from(self.action_fingerprint.as_str()),
+            ),
+        ])
+    }
+
+    /// Redacted JSON representation safe for audit logs and untrusted MCP status queries
+    /// (omits the raw HMAC token string).
+    pub fn to_redacted_json(&self) -> JsonValue {
+        JsonValue::obj([
+            ("confirmation_id", JsonValue::from(self.confirmation_id())),
             ("action_summary", JsonValue::from(self.action_summary.as_str())),
             ("tool", JsonValue::from(self.tool.as_str())),
             ("risk", self.risk.to_json()),
@@ -151,7 +188,7 @@ impl fmt::Display for ConfirmationError {
             ),
             ConfirmationError::NotApproved => write!(
                 f,
-                "confirmation token has not been approved yet; approve via safety_confirm or Control Center UI"
+                "confirmation token has not been approved yet; approve out-of-band in the authenticated Control Center UI"
             ),
         }
     }
@@ -166,13 +203,30 @@ struct StoredEntry {
 }
 
 /// Cryptographic two-phase confirmation manager with constant-time HMAC verification.
-#[derive(Debug)]
 pub struct ConfirmationGate {
     secret_key: [u8; 32],
     default_ttl_ms: u64,
+    /// Keyed by 24-char `nonce_hex` (NOT the full token) so HMAC tags are always checked in
+    /// constant time via [`ct_eq`] rather than short-circuited by `BTreeMap` lookup.
     pending: BTreeMap<String, StoredEntry>,
     consumed_order: VecDeque<String>,
     rejected_order: VecDeque<String>,
+}
+
+impl fmt::Debug for ConfirmationGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfirmationGate")
+            .field("secret_key", &"[REDACTED]")
+            .field("default_ttl_ms", &self.default_ttl_ms)
+            .field("pending_count", &self.pending.len())
+            .finish()
+    }
+}
+
+impl Drop for ConfirmationGate {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.secret_key);
+    }
 }
 
 impl Default for ConfirmationGate {
@@ -217,7 +271,7 @@ impl ConfirmationGate {
         hmac_sha256(&self.secret_key, &msg)
     }
 
-    fn parse_token(token: &str) -> Result<([u8; 12], [u8; 32]), ConfirmationError> {
+    fn parse_token(token: &str) -> Result<(String, [u8; 12], [u8; 32]), ConfirmationError> {
         let rest = token
             .strip_prefix(TOKEN_PREFIX)
             .ok_or_else(|| ConfirmationError::InvalidToken("missing token prefix".to_string()))?;
@@ -237,7 +291,7 @@ impl ConfirmationGate {
         let mut mac = [0u8; 32];
         nonce.copy_from_slice(&nonce_vec);
         mac.copy_from_slice(&mac_vec);
-        Ok((nonce, mac))
+        Ok((hex_encode(&nonce), nonce, mac))
     }
 
     fn record_history(queue: &mut VecDeque<String>, token: &str) {
@@ -277,16 +331,30 @@ impl ConfirmationGate {
     /// Issues a new confirmation token using an explicit UNIX timestamp in milliseconds.
     pub fn issue_at(&mut self, req: ConfirmationRequest, now_ms: u64) -> PendingConfirmation {
         self.prune_expired(now_ms);
+        // Bound pending map size by evicting the oldest entry if full.
+        while self.pending.len() >= MAX_PENDING_CONFIRMATIONS {
+            if let Some(oldest_key) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, e)| e.pending.created_ms)
+                .map(|(k, _)| k.clone())
+            {
+                self.pending.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
 
         let ttl = req.ttl_ms.unwrap_or(self.default_ttl_ms).max(1);
         let expires_ms = now_ms.saturating_add(ttl);
         let fingerprint = compute_action_fingerprint(&req.tool, &req.canonical_action);
         let nonce = os_random_bytes::<12>();
+        let nonce_hex = hex_encode(&nonce);
         let mac = self.compute_mac(&nonce, expires_ms, &fingerprint);
-        let token = format!("{}{}_{}", TOKEN_PREFIX, hex_encode(&nonce), hex_encode(&mac));
+        let token = format!("{}{}_{}", TOKEN_PREFIX, nonce_hex, hex_encode(&mac));
 
         let pending = PendingConfirmation {
-            token: token.clone(),
+            token,
             action_summary: req.action_summary,
             tool: req.tool,
             risk: req.risk,
@@ -300,7 +368,7 @@ impl ConfirmationGate {
         };
 
         self.pending.insert(
-            token,
+            nonce_hex,
             StoredEntry {
                 nonce,
                 pending: pending.clone(),
@@ -322,19 +390,30 @@ impl ConfirmationGate {
         items
     }
 
-    /// Inspects a specific pending confirmation by token.
+    /// Inspects a specific pending confirmation by token (verifies MAC in constant time).
     pub fn get(&self, token: &str) -> Option<&PendingConfirmation> {
-        self.pending.get(token).map(|e| &e.pending)
+        let (nonce_hex, parsed_nonce, parsed_mac) = Self::parse_token(token).ok()?;
+        let entry = self.pending.get(&nonce_hex)?;
+        let expected_mac = self.compute_mac(
+            &entry.nonce,
+            entry.pending.expires_ms,
+            &entry.pending.action_fingerprint,
+        );
+        if ct_eq(&parsed_nonce, &entry.nonce) && ct_eq(&parsed_mac, &expected_mac) {
+            Some(&entry.pending)
+        } else {
+            None
+        }
     }
 
     /// Marks an active pending confirmation as approved by the human operator
-    /// (called by MCP `safety_confirm` or the Live Control Center UI "Approve" button).
+    /// (called by the authenticated Control Center UI / operator API).
     pub fn approve(
         &mut self,
         token: &str,
         now_ms: u64,
     ) -> Result<PendingConfirmation, ConfirmationError> {
-        let (parsed_nonce, parsed_mac) = Self::parse_token(token)?;
+        let (nonce_hex, parsed_nonce, parsed_mac) = Self::parse_token(token)?;
 
         if Self::history_contains(&self.consumed_order, token) {
             return Err(ConfirmationError::AlreadyConsumed);
@@ -343,51 +422,49 @@ impl ConfirmationGate {
             return Err(ConfirmationError::Rejected);
         }
 
-        let entry = match self.pending.get_mut(token) {
-            Some(e) => e,
+        let (stored_nonce, expires_ms, fp, is_rejected) = match self.pending.get(&nonce_hex) {
+            Some(e) => (
+                e.nonce,
+                e.pending.expires_ms,
+                e.pending.action_fingerprint.clone(),
+                e.pending.rejected,
+            ),
             None => return Err(ConfirmationError::UnknownToken),
         };
 
         // Constant-time cryptographic check against stored metadata.
-        let expected_mac = {
-            let nonce = entry.nonce;
-            let expires_ms = entry.pending.expires_ms;
-            let fp = entry.pending.action_fingerprint.clone();
-            let mut msg = Vec::with_capacity(TOKEN_MAC_DOMAIN.len() + 12 + 8 + fp.len());
-            msg.extend_from_slice(TOKEN_MAC_DOMAIN);
-            msg.extend_from_slice(&nonce);
-            msg.extend_from_slice(&expires_ms.to_be_bytes());
-            msg.extend_from_slice(fp.as_bytes());
-            hmac_sha256(&self.secret_key, &msg)
-        };
-        if !ct_eq(&parsed_nonce, &entry.nonce) || !ct_eq(&parsed_mac, &expected_mac) {
+        let expected_mac = self.compute_mac(&stored_nonce, expires_ms, &fp);
+        if !ct_eq(&parsed_nonce, &stored_nonce) || !ct_eq(&parsed_mac, &expected_mac) {
             return Err(ConfirmationError::InvalidToken(
                 "HMAC verification failed".to_string(),
             ));
         }
 
-        if entry.pending.rejected {
+        if is_rejected {
             return Err(ConfirmationError::Rejected);
         }
 
-        if entry.pending.is_expired(now_ms) {
-            let expires_ms = entry.pending.expires_ms;
-            self.pending.remove(token);
+        if now_ms > expires_ms {
+            self.pending.remove(&nonce_hex);
             return Err(ConfirmationError::Expired { expires_ms, now_ms });
         }
 
+        let entry = self
+            .pending
+            .get_mut(&nonce_hex)
+            .ok_or(ConfirmationError::UnknownToken)?;
         entry.pending.approved = true;
         Ok(entry.pending.clone())
     }
 
     /// Explicitly rejects and invalidates a pending confirmation
-    /// (called by Control Center UI "Reject" button or MCP cancellation).
+    /// (called by the authenticated Control Center UI / operator API).
     pub fn reject(
         &mut self,
         token: &str,
         now_ms: u64,
     ) -> Result<PendingConfirmation, ConfirmationError> {
-        let _ = Self::parse_token(token)?;
+        let (nonce_hex, parsed_nonce, parsed_mac) = Self::parse_token(token)?;
 
         if Self::history_contains(&self.consumed_order, token) {
             return Err(ConfirmationError::AlreadyConsumed);
@@ -396,9 +473,25 @@ impl ConfirmationGate {
             return Err(ConfirmationError::Rejected);
         }
 
+        let (stored_nonce, expires_ms, fp) = match self.pending.get(&nonce_hex) {
+            Some(e) => (
+                e.nonce,
+                e.pending.expires_ms,
+                e.pending.action_fingerprint.clone(),
+            ),
+            None => return Err(ConfirmationError::UnknownToken),
+        };
+
+        let expected_mac = self.compute_mac(&stored_nonce, expires_ms, &fp);
+        if !ct_eq(&parsed_nonce, &stored_nonce) || !ct_eq(&parsed_mac, &expected_mac) {
+            return Err(ConfirmationError::InvalidToken(
+                "HMAC verification failed".to_string(),
+            ));
+        }
+
         let mut entry = self
             .pending
-            .remove(token)
+            .remove(&nonce_hex)
             .ok_or(ConfirmationError::UnknownToken)?;
 
         if entry.pending.is_expired(now_ms) {
@@ -430,7 +523,7 @@ impl ConfirmationGate {
         canonical_action: &str,
         now_ms: u64,
     ) -> Result<PendingConfirmation, ConfirmationError> {
-        let (parsed_nonce, parsed_mac) = Self::parse_token(token)?;
+        let (nonce_hex, parsed_nonce, parsed_mac) = Self::parse_token(token)?;
 
         if Self::history_contains(&self.consumed_order, token) {
             return Err(ConfirmationError::AlreadyConsumed);
@@ -441,55 +534,54 @@ impl ConfirmationGate {
 
         let actual_fingerprint = compute_action_fingerprint(tool, canonical_action);
 
-        let stored = match self.pending.get(token) {
-            Some(s) => s,
-            None => return Err(ConfirmationError::UnknownToken),
-        };
+        let (stored_nonce, expires_ms, stored_fp, is_rejected, is_approved) =
+            match self.pending.get(&nonce_hex) {
+                Some(s) => (
+                    s.nonce,
+                    s.pending.expires_ms,
+                    s.pending.action_fingerprint.clone(),
+                    s.pending.rejected,
+                    s.pending.approved,
+                ),
+                None => return Err(ConfirmationError::UnknownToken),
+            };
 
-        if stored.pending.rejected {
-            return Err(ConfirmationError::Rejected);
-        }
-
-        if stored.pending.is_expired(now_ms) {
-            let expires_ms = stored.pending.expires_ms;
-            self.pending.remove(token);
-            return Err(ConfirmationError::Expired { expires_ms, now_ms });
-        }
-
-        // First verify the token's own cryptographic authenticity against stored metadata.
-        let stored_mac = self.compute_mac(
-            &stored.nonce,
-            stored.pending.expires_ms,
-            &stored.pending.action_fingerprint,
-        );
-        if !ct_eq(&parsed_nonce, &stored.nonce) || !ct_eq(&parsed_mac, &stored_mac) {
+        // First verify the token's own cryptographic authenticity in constant time.
+        let stored_mac = self.compute_mac(&stored_nonce, expires_ms, &stored_fp);
+        if !ct_eq(&parsed_nonce, &stored_nonce) || !ct_eq(&parsed_mac, &stored_mac) {
             return Err(ConfirmationError::InvalidToken(
                 "HMAC verification failed".to_string(),
             ));
         }
 
+        if is_rejected {
+            return Err(ConfirmationError::Rejected);
+        }
+
+        if now_ms > expires_ms {
+            self.pending.remove(&nonce_hex);
+            return Err(ConfirmationError::Expired { expires_ms, now_ms });
+        }
+
         // Verify strict cryptographic binding to the exact requested action.
-        let bound_mac =
-            self.compute_mac(&stored.nonce, stored.pending.expires_ms, &actual_fingerprint);
-        if !ct_eq(
-            stored.pending.action_fingerprint.as_bytes(),
-            actual_fingerprint.as_bytes(),
-        ) || !ct_eq(&parsed_mac, &bound_mac)
+        let bound_mac = self.compute_mac(&stored_nonce, expires_ms, &actual_fingerprint);
+        if !ct_eq(stored_fp.as_bytes(), actual_fingerprint.as_bytes())
+            || !ct_eq(&parsed_mac, &bound_mac)
         {
             return Err(ConfirmationError::ActionMismatch {
-                expected_fingerprint: stored.pending.action_fingerprint.clone(),
+                expected_fingerprint: stored_fp,
                 actual_fingerprint,
             });
         }
 
-        if !stored.pending.approved {
+        if !is_approved {
             return Err(ConfirmationError::NotApproved);
         }
 
         // Consume single-use token atomically so replay is impossible.
         let consumed = self
             .pending
-            .remove(token)
+            .remove(&nonce_hex)
             .ok_or(ConfirmationError::UnknownToken)?;
         Self::record_history(&mut self.consumed_order, token);
         Ok(consumed.pending)

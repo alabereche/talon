@@ -141,6 +141,9 @@ pub struct FocusLock {
     locked: Option<LockedWindow>,
     title_policy: TitleMatchPolicy,
     require_lock: bool,
+    /// When `true`, the lock was placed by an operator (Control Center UI/API) and cannot be
+    /// unlocked or overwritten by untrusted MCP tool calls.
+    operator_locked: bool,
 }
 
 impl FocusLock {
@@ -150,6 +153,7 @@ impl FocusLock {
             locked: None,
             title_policy: TitleMatchPolicy::Exact,
             require_lock: false,
+            operator_locked: false,
         }
     }
 
@@ -161,6 +165,11 @@ impl FocusLock {
     /// Returns whether an active focus lock is mandatory before input actions.
     pub fn require_lock(&self) -> bool {
         self.require_lock
+    }
+
+    /// Returns `true` if the active focus lock was set by the operator and is protected from MCP unlock.
+    pub fn is_operator_locked(&self) -> bool {
+        self.locked.is_some() && self.operator_locked
     }
 
     /// Configures how titles are compared during [`Self::verify_focus`].
@@ -185,9 +194,33 @@ impl FocusLock {
         locked
     }
 
-    /// Releases the current focus lock, returning the previously locked window if any.
+    /// Operator-initiated lock that cannot be cleared or retargeted by untrusted MCP calls.
+    pub fn lock_operator(&mut self, window: &WindowInfo) -> LockedWindow {
+        let locked = self.lock_at(window, now_unix_ms());
+        self.operator_locked = true;
+        locked
+    }
+
+    /// Agent/MCP lock attempt: succeeds unless an operator-enforced lock is currently held.
+    pub fn lock_agent(&mut self, window: &WindowInfo) -> Result<LockedWindow, &'static str> {
+        if self.is_operator_locked() {
+            return Err("focus lock is held by the human operator and cannot be retargeted via MCP");
+        }
+        Ok(self.lock(window))
+    }
+
+    /// Releases the current focus lock (operator/internal), returning the previously locked window.
     pub fn unlock(&mut self) -> Option<LockedWindow> {
+        self.operator_locked = false;
         self.locked.take()
+    }
+
+    /// Agent/MCP unlock attempt: refuses to clear an operator-enforced lock.
+    pub fn unlock_agent(&mut self) -> Result<Option<LockedWindow>, &'static str> {
+        if self.is_operator_locked() {
+            return Err("focus lock is held by the human operator and cannot be unlocked via MCP");
+        }
+        Ok(self.unlock())
     }
 
     /// Returns the currently locked window, if any.
@@ -246,7 +279,7 @@ impl FocusLock {
             });
         }
 
-        if locked.pid != 0 && win.pid != 0 && win.pid != locked.pid {
+        if locked.pid != 0 && win.pid != locked.pid {
             return Err(FocusMismatchError {
                 kind: FocusMismatchKind::PidMismatch,
                 expected: Some(Box::new(locked.clone())),
@@ -294,6 +327,7 @@ impl FocusLock {
     pub fn status_json(&self) -> JsonValue {
         JsonValue::obj([
             ("locked", JsonValue::from(self.is_locked())),
+            ("operator_locked", JsonValue::from(self.is_operator_locked())),
             ("require_lock", JsonValue::from(self.require_lock)),
             ("title_policy", JsonValue::from(self.title_policy.as_str())),
             (

@@ -155,6 +155,10 @@ pub struct InspectSnapshot {
     pub image_height: u32,
     /// UNIX epoch timestamp in milliseconds when the frame was captured.
     pub captured_at_ms: u64,
+    /// Measured screen capture elapsed time in milliseconds.
+    pub capture_ms: f64,
+    /// Measured C11 vision detection elapsed time in milliseconds.
+    pub detect_ms: f64,
 }
 
 impl InspectSnapshot {
@@ -224,6 +228,8 @@ impl InspectSnapshot {
             ("image_width", JsonValue::from(self.image_width)),
             ("image_height", JsonValue::from(self.image_height)),
             ("captured_at_ms", JsonValue::from(self.captured_at_ms)),
+            ("capture_ms", JsonValue::from(self.capture_ms)),
+            ("detect_ms", JsonValue::from(self.detect_ms)),
         ])
     }
 }
@@ -540,7 +546,9 @@ impl DesktopController {
         include_vision_boxes: bool,
     ) -> Result<InspectSnapshot, TalonError> {
         let captured_at_ms = now_unix_ms();
+        let cap_t0 = Instant::now();
         let frame = self.driver.capture_screen(None)?;
+        let capture_ms = (cap_t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
         let frame_sha256 = frame.sha256_hex();
         let screen_width = frame.width;
         let screen_height = frame.height;
@@ -573,11 +581,13 @@ impl DesktopController {
         }
 
         // 2. Run C11 vision UI box detector and IoU-fuse ungrounded visual boxes.
+        let det_t0 = Instant::now();
         let vision_boxes = if include_vision_boxes {
             detect_ui_boxes(&frame, 96)?
         } else {
             Vec::new()
         };
+        let detect_ms = (det_t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
         let mut vision_fused_count: usize = 0;
 
         for vb in vision_boxes {
@@ -683,7 +693,7 @@ impl DesktopController {
         };
 
         let screen_thumb = if frame.width > 0 && frame.height > 0 {
-            let tw = frame.width.min(320).max(1);
+            let tw = frame.width.clamp(1, 320);
             let th = (((frame.height as u64) * (tw as u64)) / (frame.width as u64).max(1))
                 .max(1) as u32;
             resize_rgba(&frame, tw, th).ok()
@@ -708,6 +718,8 @@ impl DesktopController {
             image_width,
             image_height,
             captured_at_ms,
+            capture_ms,
+            detect_ms,
         })
     }
 }

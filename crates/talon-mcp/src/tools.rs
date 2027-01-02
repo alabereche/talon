@@ -1,8 +1,8 @@
-//! Complete 22-Tool Computer-Use MCP Registry, JSON Schemas, and Tool Outcome Models.
+//! 25-Tool Computer-Use MCP Registry, JSON Schemas, and Tool Outcome Models.
 
 use talon_core::{JsonValue, RiskLevel, SafetyVerdict, TalonError};
 
-/// Canonical list of all 26 TALON MCP tool names.
+/// Canonical list of all 25 TALON MCP tool names.
 pub const ALL_TOOL_NAMES: &[&str] = &[
     "desktop_inspect",
     "screen_capture",
@@ -24,7 +24,6 @@ pub const ALL_TOOL_NAMES: &[&str] = &[
     "shell_exec",
     "voice_command",
     "safety_status",
-    "safety_confirm",
     "kill_switch",
     "audit_verify",
     "action_sequence",
@@ -159,12 +158,12 @@ impl ToolCallOutcome {
     }
 }
 
-/// Returns `true` if `name` is one of the 22 registered TALON MCP tools.
+/// Returns `true` if `name` is one of the 25 registered TALON MCP tools.
 pub fn is_known_tool(name: &str) -> bool {
     ALL_TOOL_NAMES.contains(&name)
 }
 
-/// Builds the full MCP `tools/list` tool descriptor array containing all 22 tools and their
+/// Builds the full MCP `tools/list` tool descriptor array containing all 25 tools and their
 /// complete JSON Schemas.
 pub fn tool_definitions_json() -> Vec<JsonValue> {
     vec![
@@ -367,7 +366,7 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
                     ("button", prop_enum("Mouse button to click (default: left).", &["left", "right", "middle"])),
                     ("double_click", prop_bool("Perform a double-click instead of a single click (default: false).")),
                     ("instant", prop_bool("Skip smooth human Bezier approach motion (default: false).")),
-                    ("confirmation_token", prop_str("Approved single-use HMAC confirmation token from `safety_confirm` for gated high-risk buttons.")),
+                    ("confirmation_token", prop_str("Approved single-use HMAC confirmation token approved out-of-band by the human operator in the Control Center for gated high-risk buttons.")),
                 ],
                 &[],
             ),
@@ -523,15 +522,15 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
         ),
         tool_def(
             "app_launch",
-            "Launch a desktop application (automatically resolving Windows Registry App Paths such as chrome.exe / msedge.exe) or open a safe URL/protocol directly (https://, whatsapp:, mailto:) without cmd.exe shell escaping issues, after routing through the Senior Safety Firewall.",
+            "Launch a desktop application (resolving Windows Registry App Paths such as chrome.exe / msedge.exe) or open an http://, https://, or mailto: URL directly, after routing argv through the Safety Firewall.",
             schema_obj(
                 [
-                    ("command", prop_str("Executable name/path (e.g. 'chrome.exe', 'mspaint.exe') or safe URL/URI (e.g. 'https://youtube.com', 'whatsapp:').")),
+                    ("command", prop_str("Executable name/path (e.g. 'chrome.exe', 'mspaint.exe') or safe URL (e.g. 'https://example.com', 'mailto:user@example.com').")),
                     (
                         "args",
                         JsonValue::obj([
                             ("type", JsonValue::from("array")),
-                            ("description", JsonValue::from("Optional list of command-line arguments.")),
+                            ("description", JsonValue::from("Optional list of command-line arguments (must be empty when opening a URL).")),
                             ("items", JsonValue::obj([("type", JsonValue::from("string"))])),
                         ]),
                     ),
@@ -544,13 +543,13 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
         ),
         tool_def(
             "shell_exec",
-            "Execute a shell command ONLY after passing TALON's deep Shell AST/Token Risk Analyzer (`ShellGuard`) and cryptographic Confirmation Gate. Hard-blocks catastrophic attacks (`rm -rf /`, Base64-obfuscated pipes, fork bombs, credential exfiltration).",
+            "Execute a shell command ONLY after passing TALON's Shell AST/Token Risk Analyzer (`ShellGuard`) and cryptographic Confirmation Gate. Hard-blocks catastrophic attacks (`rm -rf /`, Base64-obfuscated pipes, fork bombs, credential exfiltration).",
             schema_obj(
                 [
                     ("command", prop_str("Shell command string to analyze and execute.")),
                     ("cwd", prop_str("Optional working directory for command execution.")),
                     ("timeout_ms", prop_int_min("Execution timeout in milliseconds (default: 10000, max: 120000).", 100)),
-                    ("confirmation_token", prop_str("Approved single-use HMAC confirmation token returned by a previous gated call.")),
+                    ("confirmation_token", prop_str("Approved single-use HMAC confirmation token approved by the operator in the Control Center.")),
                 ],
                 &["command"],
             ),
@@ -559,7 +558,7 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
         ),
         tool_def(
             "voice_command",
-            "Process a bilingual Arabic + English spoken transcript or base64 PCM16 WAV clip through TALON's Voice DSP/VAD/Intent compiler. Emergency stop phrases (`توقف`, `قف`, `stop`, `halt`, `abort`) IMMEDIATELY trip the Human Takeover Kill-Switch.",
+            "Process a bilingual Arabic + English spoken transcript or base64 PCM16 WAV clip through TALON's Voice DSP/VAD/Intent compiler. Emergency stop phrases (`توقف`, `قف`, `stop`, `halt`, `abort`) immediately trip the Human Takeover Kill-Switch.",
             schema_obj(
                 [
                     ("text", prop_str("Spoken Arabic, English, or mixed voice transcript.")),
@@ -573,30 +572,17 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
         ),
         tool_def(
             "safety_status",
-            "Retrieve live Senior Safety Firewall telemetry: policy mode, Human Takeover Kill-Switch state, Focus-Lock window, pending HMAC confirmations, and real-time block/allow metrics.",
+            "Retrieve live Safety Firewall telemetry: policy mode, Human Takeover Kill-Switch state, Focus-Lock window, redacted pending HMAC confirmations (tokens omitted), and block/allow metrics.",
             schema_obj([], &[]),
             true,
             false,
         ),
         tool_def(
-            "safety_confirm",
-            "Approve or reject a pending cryptographic HMAC-SHA256 confirmation token issued by the Safety Firewall.",
-            schema_obj(
-                [
-                    ("token", prop_str("Pending confirmation token (`talon_cfm_...`) to approve or reject.")),
-                    ("approve", prop_bool("Set `true` to approve or `false` to explicitly reject the pending action (default: true).")),
-                ],
-                &["token"],
-            ),
-            false,
-            false,
-        ),
-        tool_def(
             "kill_switch",
-            "Inspect, trip, or explicitly reset TALON's Human Takeover Kill-Switch. When tripped, all mutating desktop and shell automation is unconditionally halted.",
+            "Inspect or trip TALON's Human Takeover Kill-Switch. When tripped, all mutating desktop and shell automation is halted. Resetting a tripped kill-switch is strictly operator-only via the authenticated Control Center.",
             schema_obj(
                 [
-                    ("action", prop_enum("Kill-switch action: `trip`, `reset`, or `status` (default: status).", &["trip", "reset", "status"])),
+                    ("action", prop_enum("Kill-switch action: `trip` or `status` (default: status). Reset is operator-only via Control Center.", &["trip", "status"])),
                     ("reason", prop_str("Optional human-readable reason when tripping the kill-switch.")),
                 ],
                 &[],
@@ -619,7 +605,7 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
         ),
         tool_def(
             "action_sequence",
-            "Execute a multi-step desktop workflow (up to 128 steps) locally in a single MCP round-trip for 5x-10x faster human-like execution and minimal tool-call quota usage. Every step runs through the full 5-Layer Senior Safety Firewall (Kill-Switch, Focus-Lock, ShellGuard/UiGuard, HMAC Confirmation Gate, SHA-256 Audit Ledger) and halts immediately on error or safety block.",
+            "Execute a multi-step desktop workflow (up to 128 steps) locally in a single MCP round-trip. Every step runs through the full 5-Layer Safety Firewall (Kill-Switch, Focus-Lock, ShellGuard/UiGuard, HMAC Confirmation Gate, SHA-256 Audit Ledger) and halts immediately on error or safety block.",
             schema_obj(
                 [
                     (
@@ -670,10 +656,10 @@ pub fn tool_definitions_json() -> Vec<JsonValue> {
         ),
         tool_def(
             "click_element",
-            "Locate a UI element or Desktop icon by bilingual Arabic/English label via fast native OS Accessibility / Windows UI Automation (no screenshot required), flash a non-intrusive visual target highlight overlay, and click or double-click its exact center with full Senior Safety Firewall enforcement.",
+            "Locate a UI element or Desktop icon by bilingual Arabic/English label via OS Accessibility / Windows UI Automation (no screenshot required), flash a visual target highlight overlay, and click or double-click its center with Safety Firewall enforcement.",
             schema_obj(
                 [
-                    ("query", prop_str("Bilingual Arabic or English UI element label or node_id (e.g. 'GIMP 3.2.4', 'تخطي', 'Skip', 'Maximize', 'Don’t save'). Exact matches are prioritized over substring matches.")),
+                    ("query", prop_str("Bilingual Arabic or English UI element label or node_id (e.g. 'Skip', 'تخطي', 'Maximize', 'Don't save'). Exact matches are prioritized over substring matches.")),
                     ("button", prop_enum("Mouse button to click (default: left).", &["left", "right", "middle"])),
                     ("double_click", prop_bool("Perform a double-click instead of a single click (default: false).")),
                     ("instant", prop_bool("Skip smooth human Bezier approach motion (default: false).")),

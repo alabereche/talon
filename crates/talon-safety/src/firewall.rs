@@ -248,6 +248,14 @@ impl SafetyFirewall {
             .add_workspace_root(path);
     }
 
+    pub fn workspace_roots(&self) -> Vec<String> {
+        self.shell_guard
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .workspace_roots()
+            .to_vec()
+    }
+
     // ------------------------------------------------------------------------
     // Layer 1: Focus-Lock Controls
     // ------------------------------------------------------------------------
@@ -266,11 +274,35 @@ impl SafetyFirewall {
             .lock_at(window, now_ms)
     }
 
+    /// Operator-initiated focus lock (cannot be cleared or retargeted via untrusted MCP calls).
+    pub fn lock_window_operator(&self, window: &WindowInfo) -> LockedWindow {
+        self.focus_lock
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .lock_operator(window)
+    }
+
+    /// Agent/MCP focus lock attempt (fails if an operator lock is active).
+    pub fn lock_window_agent(&self, window: &WindowInfo) -> Result<LockedWindow, &'static str> {
+        self.focus_lock
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .lock_agent(window)
+    }
+
     pub fn unlock_window(&self) -> Option<LockedWindow> {
         self.focus_lock
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .unlock()
+    }
+
+    /// Agent/MCP unlock attempt (refuses to clear an operator-held lock).
+    pub fn unlock_window_agent(&self) -> Result<Option<LockedWindow>, &'static str> {
+        self.focus_lock
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .unlock_agent()
     }
 
     pub fn locked_window(&self) -> Option<LockedWindow> {
@@ -279,6 +311,13 @@ impl SafetyFirewall {
             .unwrap_or_else(|e| e.into_inner())
             .current()
             .cloned()
+    }
+
+    pub fn is_focus_operator_locked(&self) -> bool {
+        self.focus_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_operator_locked()
     }
 
     pub fn set_focus_title_policy(&self, policy: TitleMatchPolicy) {
@@ -458,7 +497,24 @@ impl SafetyFirewall {
 
     /// Evaluates a shell command through Kill-Switch -> ShellGuard -> ConfirmationGate -> AuditLedger.
     pub fn check_shell(&self, command: &str, confirmation_token: Option<&str>) -> SafetyVerdict {
-        self.check_shell_at(command, confirmation_token, now_unix_ms())
+        self.check_shell_with_context_at(command, None, None, confirmation_token, now_unix_ms())
+    }
+
+    /// Evaluates a shell command with working directory (`cwd`) and live cursor position.
+    pub fn check_shell_with_context(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        actual_cursor: Option<Point>,
+        confirmation_token: Option<&str>,
+    ) -> SafetyVerdict {
+        self.check_shell_with_context_at(
+            command,
+            cwd,
+            actual_cursor,
+            confirmation_token,
+            now_unix_ms(),
+        )
     }
 
     /// Evaluates a shell command using an explicit UNIX timestamp in milliseconds (deterministic testing).
@@ -468,16 +524,29 @@ impl SafetyFirewall {
         confirmation_token: Option<&str>,
         now_ms: u64,
     ) -> SafetyVerdict {
+        self.check_shell_with_context_at(command, None, None, confirmation_token, now_ms)
+    }
+
+    /// Evaluates a shell command with explicit `cwd`, live cursor, and UNIX timestamp.
+    pub fn check_shell_with_context_at(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        actual_cursor: Option<Point>,
+        confirmation_token: Option<&str>,
+        now_ms: u64,
+    ) -> SafetyVerdict {
         let started = Instant::now();
         self.counters.total_checks.fetch_add(1, Ordering::Relaxed);
 
-        // Layer 0: Unconditional Kill-Switch check.
-        if let Some(verdict) = self.check_kill_switch_gate("shell_exec", None, None, now_ms, started)
+        // Layer 0: Unconditional Kill-Switch check (including optional cursor displacement check).
+        if let Some(verdict) =
+            self.check_kill_switch_gate("shell_exec", None, actual_cursor, now_ms, started)
         {
             return verdict;
         }
 
-        // Layer 1: Deep ShellGuard AST/token analysis.
+        // Layer 1: ShellGuard token/policy analysis.
         let assessment: ShellAssessment = self
             .shell_guard
             .read()
@@ -485,15 +554,83 @@ impl SafetyFirewall {
             .analyze(command);
 
         let policy = self.policy_mode();
-        let canonical_action = command.trim();
-        let summary = format!("shell_exec: {}", truncate_summary(canonical_action));
+        let trimmed = command.trim();
+        let canonical_action = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => format!("cwd={}|cmd={}", dir, trimmed),
+            None => trimmed.to_string(),
+        };
+        let summary = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => format!(
+                "shell_exec (cwd={}): {}",
+                truncate_summary(dir),
+                truncate_summary(trimmed)
+            ),
+            None => format!("shell_exec: {}", truncate_summary(trimmed)),
+        };
         let detail = assessment.to_json();
 
         // Layer 2: Policy mode + Confirmation Gate resolution.
         self.resolve_verdict(
             "shell_guard",
             "shell_exec",
-            canonical_action,
+            &canonical_action,
+            &summary,
+            None,
+            policy,
+            assessment.level,
+            assessment.confirmable,
+            &assessment.rule_id,
+            &assessment.reason,
+            assessment.hints,
+            detail,
+            confirmation_token,
+            now_ms,
+            started,
+        )
+    }
+
+    /// Evaluates a direct argv process launch (`app_launch`) without re-serializing into a shell
+    /// string (preventing `#` comment truncation or quote-splitting evasion).
+    pub fn check_argv_launch(
+        &self,
+        command: &str,
+        args: &[String],
+        actual_cursor: Option<Point>,
+        confirmation_token: Option<&str>,
+    ) -> SafetyVerdict {
+        let now_ms = now_unix_ms();
+        let started = Instant::now();
+        self.counters.total_checks.fetch_add(1, Ordering::Relaxed);
+
+        if let Some(verdict) =
+            self.check_kill_switch_gate("app_launch", None, actual_cursor, now_ms, started)
+        {
+            return verdict;
+        }
+
+        let assessment: ShellAssessment = self
+            .shell_guard
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .analyze_argv(command, args);
+
+        let policy = self.policy_mode();
+        let mut canonical_action = format!("argv:cmd={}", command.trim());
+        for (i, a) in args.iter().enumerate() {
+            canonical_action.push_str(&format!("|arg{}={}:{}", i, a.len(), a));
+        }
+        let preview = if args.is_empty() {
+            command.trim().to_string()
+        } else {
+            format!("{} {}", command.trim(), args.join(" "))
+        };
+        let summary = format!("app_launch: {}", truncate_summary(&preview));
+        let detail = assessment.to_json();
+
+        self.resolve_verdict(
+            "shell_guard",
+            "app_launch",
+            &canonical_action,
             &summary,
             None,
             policy,
@@ -571,7 +708,7 @@ impl SafetyFirewall {
                     "FOCUS-LOCK-MISMATCH",
                     err.reason,
                     vec![
-                        "Re-focus the locked target window or call unlock_window/lock_window before retrying.".into(),
+                        "Re-focus the locked target window or unlock via operator controls before retrying.".into(),
                     ],
                 );
             }
@@ -638,7 +775,7 @@ impl SafetyFirewall {
                     event.reason,
                     vec![
                         "Automation is halted due to human takeover or emergency stop.".into(),
-                        "Call `reset_kill_switch()` explicitly when ready to resume.".into(),
+                        "Reset out-of-band in the authenticated Control Center UI when ready to resume.".into(),
                     ],
                 ));
             }
@@ -666,7 +803,7 @@ impl SafetyFirewall {
                 "KILL-SWITCH-TRIPPED",
                 reason,
                 vec![
-                    "Automation is halted until the operator explicitly resets the kill-switch."
+                    "Automation is halted until the human operator explicitly resets the kill-switch out-of-band."
                         .into(),
                 ],
             ));
@@ -843,7 +980,7 @@ impl SafetyFirewall {
                         rule_id: err.rule_id().to_string(),
                         reason: err_msg,
                         hints: vec![
-                            "Request a fresh confirmation token and have the operator approve it via safety_confirm or the Control Center UI.".into(),
+                            "Have the human operator approve this action out-of-band in the authenticated Control Center UI.".into(),
                         ],
                     };
                 }
@@ -875,6 +1012,7 @@ impl SafetyFirewall {
             .fetch_add(1, Ordering::Relaxed);
         self.counters.blocked.fetch_add(1, Ordering::Relaxed);
         let latency_us = started.elapsed().as_micros() as u64;
+        // Audit log records only the non-secret confirmation_id and fingerprint, never the raw MAC token.
         self.record_event_and_audit(
             layer,
             tool,
@@ -885,7 +1023,11 @@ impl SafetyFirewall {
             &eff_reason,
             JsonValue::obj([
                 ("assessment", detail),
-                ("pending_token", JsonValue::from(pending.token.as_str())),
+                ("confirmation_id", JsonValue::from(pending.confirmation_id())),
+                (
+                    "action_fingerprint",
+                    JsonValue::from(pending.action_fingerprint.as_str()),
+                ),
                 ("expires_ms", JsonValue::from(pending.expires_ms)),
             ]),
             latency_us,
@@ -896,7 +1038,7 @@ impl SafetyFirewall {
     }
 
     // ------------------------------------------------------------------------
-    // Confirmation Gate Inspection / Approval / Rejection (MCP + Control Center UI)
+    // Confirmation Gate Inspection / Approval / Rejection (Authenticated Control Center UI)
     // ------------------------------------------------------------------------
 
     pub fn list_pending_confirmations(&self) -> Vec<PendingConfirmation> {
@@ -930,13 +1072,13 @@ impl SafetyFirewall {
                 .fetch_add(1, Ordering::Relaxed);
             self.record_event_and_audit(
                 "confirmation_gate",
-                "safety_confirm",
+                "operator_confirm",
                 None,
                 pending.risk,
                 "confirmation_approved",
                 &pending.rule_id,
                 &format!("operator approved '{}'", pending.action_summary),
-                pending.to_json(),
+                pending.to_redacted_json(),
                 0,
                 now_ms,
             );
@@ -964,13 +1106,13 @@ impl SafetyFirewall {
                 .fetch_add(1, Ordering::Relaxed);
             self.record_event_and_audit(
                 "confirmation_gate",
-                "safety_reject",
+                "operator_reject",
                 None,
                 pending.risk,
                 "confirmation_rejected",
                 &pending.rule_id,
                 &format!("operator rejected '{}'", pending.action_summary),
-                pending.to_json(),
+                pending.to_redacted_json(),
                 0,
                 now_ms,
             );
@@ -979,7 +1121,7 @@ impl SafetyFirewall {
     }
 
     // ------------------------------------------------------------------------
-    // Telemetry, Audit Ledger & Live Control Center Snapshot
+    // Telemetry, Unified Audit Ledger & Live Control Center Snapshot
     // ------------------------------------------------------------------------
 
     pub fn metrics(&self) -> SafetyMetrics {
@@ -1012,6 +1154,29 @@ impl SafetyFirewall {
         guard.iter().skip(skip).cloned().collect()
     }
 
+    /// Appends a tool execution record to the firewall's single shared hash-chained [`AuditLedger`].
+    pub fn append_audit(&self, record: AuditRecordInput) -> Result<AuditEntry, TalonError> {
+        self.audit_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append(record)
+    }
+
+    pub fn audit_len(&self) -> usize {
+        self.audit_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn audit_head_hash(&self) -> String {
+        self.audit_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .head_hash()
+            .to_string()
+    }
+
     pub fn recent_audit(&self, n: usize) -> Vec<AuditEntry> {
         self.audit_ledger
             .lock()
@@ -1026,8 +1191,19 @@ impl SafetyFirewall {
             .verify_chain()
     }
 
-    /// Produces a complete JSON status snapshot for the Live Control Center dashboard & MCP tools.
+    /// Produces a complete JSON status snapshot for the **authenticated** Control Center UI
+    /// (includes pending confirmation tokens so the operator can approve/reject them).
     pub fn status_json(&self) -> JsonValue {
+        self.build_status_json(false)
+    }
+
+    /// Produces a redacted JSON status snapshot safe for untrusted MCP clients
+    /// (omits raw HMAC confirmation tokens; exposes only `confirmation_id` metadata).
+    pub fn status_json_redacted(&self) -> JsonValue {
+        self.build_status_json(true)
+    }
+
+    fn build_status_json(&self, redact_tokens: bool) -> JsonValue {
         let now_ms = now_unix_ms();
         let pending = self.list_pending_confirmations_at(now_ms);
         let focus_json = self
@@ -1040,14 +1216,17 @@ impl SafetyFirewall {
             (ledger.len(), ledger.head_hash().to_string())
         };
 
+        let pending_json = if redact_tokens {
+            JsonValue::arr(pending.iter().map(PendingConfirmation::to_redacted_json))
+        } else {
+            JsonValue::arr(pending.iter().map(PendingConfirmation::to_json))
+        };
+
         JsonValue::obj([
             ("policy_mode", JsonValue::from(self.policy_mode().as_str())),
             ("kill_switch", self.kill_switch.status_json()),
             ("focus_lock", focus_json),
-            (
-                "pending_confirmations",
-                JsonValue::arr(pending.iter().map(PendingConfirmation::to_json)),
-            ),
+            ("pending_confirmations", pending_json),
             ("metrics", self.metrics().to_json()),
             ("audit_entries", JsonValue::from(audit_len)),
             ("audit_head_hash", JsonValue::from(audit_head_hash.as_str())),

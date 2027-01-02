@@ -219,7 +219,7 @@ pub trait SttEngine: Send + Sync {
 // PATH Binary Discovery
 // ---------------------------------------------------------------------------
 
-/// Searches `PATH` for an executable file named `binary_name`.
+/// Searches absolute directories in `PATH` for an executable file named `binary_name`.
 pub fn find_binary_on_path(binary_name: &str) -> Option<PathBuf> {
     if binary_name.is_empty()
         || binary_name.contains('/')
@@ -229,10 +229,50 @@ pub fn find_binary_on_path(binary_name: &str) -> Option<PathBuf> {
         return None;
     }
     let path_env = env::var_os("PATH")?;
+
+    #[cfg(windows)]
+    let exts: Vec<String> = {
+        let has_ext = Path::new(binary_name).extension().is_some();
+        if has_ext {
+            vec![String::new()]
+        } else {
+            let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".to_string());
+            let mut list: Vec<String> = pathext
+                .split(';')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s.starts_with('.'))
+                .collect();
+            if list.is_empty() {
+                list.push(".exe".to_string());
+            }
+            list
+        }
+    };
+
     for dir in env::split_paths(&path_env) {
-        let candidate = dir.join(binary_name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
+        // Ignore empty or relative PATH entries to avoid CWD binary hijacking.
+        if !dir.is_absolute() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            for ext in &exts {
+                let candidate = if ext.is_empty() {
+                    dir.join(binary_name)
+                } else {
+                    dir.join(format!("{binary_name}{ext}"))
+                };
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join(binary_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -366,7 +406,6 @@ pub fn build_stt_argv(
             }
         }
         SttBackendKind::Whisper => {
-            args.push(wav_path.as_os_str().to_os_string());
             let model_name = match model {
                 Some(m) => validate_model_arg(m)?,
                 None => "base",
@@ -384,6 +423,8 @@ pub fn build_stt_argv(
                     args.push(OsString::from(short));
                 }
             }
+            args.push(OsString::from("--"));
+            args.push(wav_path.as_os_str().to_os_string());
         }
         SttBackendKind::VoskTranscriber => {
             args.push(OsString::from("-i"));
@@ -494,11 +535,14 @@ impl SttEngine for LocalBinaryStt {
         }
 
         // OpenAI `whisper` writes `<stem>.txt` inside `output_dir`; whisper-cli and
-        // vosk-transcriber emit text on stdout.
+        // vosk-transcriber emit text on stdout. Read capped at MAX_STT_PIPE_BYTES.
         let raw_text = if backend.kind == SttBackendKind::Whisper {
             let txt_path = temp_dir.path().join("segment.txt");
             if txt_path.is_file() {
-                fs::read_to_string(&txt_path).map_err(|e| SttError::Io(e.to_string()))?
+                let file = fs::File::open(&txt_path).map_err(|e| SttError::Io(e.to_string()))?;
+                let bytes = drain_pipe(file, MAX_STT_PIPE_BYTES)
+                    .map_err(|e| SttError::Io(e.to_string()))?;
+                String::from_utf8_lossy(&bytes).into_owned()
             } else {
                 stdout
             }
@@ -527,10 +571,11 @@ fn resolve_backend(config: &SttConfig) -> Option<DetectedSttBackend> {
                 let name = explicit
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("");
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 if name.contains("vosk") {
                     SttBackendKind::VoskTranscriber
-                } else if name == "whisper" {
+                } else if name == "whisper" || name == "whisper.exe" {
                     SttBackendKind::Whisper
                 } else {
                     SttBackendKind::WhisperCli
@@ -569,16 +614,50 @@ fn drain_pipe<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(unix)]
+extern "C" {
+    fn setpgid(pid: i32, pgid: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn terminate_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        const SIGKILL: i32 = 9;
+        let pid = child.id() as i32;
+        if pid > 0 {
+            unsafe {
+                let _ = kill(-pid, SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_command_with_timeout(
     binary: &Path,
     argv: &[OsString],
     timeout: Duration,
 ) -> Result<(String, String, Option<i32>), SttError> {
-    let mut child = Command::new(binary)
-        .args(argv)
+    let mut cmd = Command::new(binary);
+    cmd.args(argv)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| SttError::Io(format!("failed to spawn '{}': {e}", binary.display())))?;
 
@@ -599,8 +678,7 @@ fn run_command_with_timeout(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child_tree(&mut child);
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
                     return Err(SttError::Timeout {
@@ -611,8 +689,7 @@ fn run_command_with_timeout(
                 thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child_tree(&mut child);
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
                 return Err(SttError::Io(e.to_string()));
@@ -643,6 +720,29 @@ fn clean_stt_output(raw: &str) -> String {
         .join(" ")
 }
 
+fn random_hex_suffix() -> String {
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            let mut buf = [0u8; 16];
+            if f.read_exact(&mut buf).is_ok() {
+                let mut s = String::with_capacity(32);
+                for b in buf {
+                    use std::fmt::Write;
+                    let _ = write!(&mut s, "{b:02x}");
+                }
+                return s;
+            }
+        }
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{seq:x}_{nanos:x}")
+}
+
 /// RAII temporary working directory cleaned up automatically on drop.
 struct TempDirGuard {
     path: PathBuf,
@@ -653,21 +753,21 @@ impl TempDirGuard {
         let base = env::temp_dir();
         let pid = std::process::id();
         for attempt in 0..32u32 {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let dir = base.join(format!("talon_voice_stt_{pid}_{seq}_{nanos:x}_{attempt}"));
-            match fs::create_dir(&dir) {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-                    }
-                    return Ok(Self { path: dir });
+            let rand = random_hex_suffix();
+            let dir = base.join(format!("talon_voice_stt_{pid}_{rand}_{attempt}"));
+            let create_res = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    fs::DirBuilder::new().mode(0o700).create(&dir)
                 }
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir(&dir)
+                }
+            };
+            match create_res {
+                Ok(()) => return Ok(Self { path: dir }),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(SttError::Io(e.to_string())),
             }
@@ -814,7 +914,6 @@ mod tests {
         assert_eq!(
             w_strs,
             vec![
-                "/tmp/test_audio.wav",
                 "--model",
                 "base",
                 "--output_format",
@@ -822,7 +921,9 @@ mod tests {
                 "--output_dir",
                 "/tmp/out",
                 "--language",
-                "en"
+                "en",
+                "--",
+                "/tmp/test_audio.wav"
             ]
         );
 

@@ -3,7 +3,7 @@ name = "talon-safety"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Unbreakable Senior Engineer Safety Firewall for TALON: deep shell AST/token risk analyzer, bilingual Arabic/English UI semantic guard, focus-lock engine, human takeover kill-switch, and cryptographic two-phase confirmation gate."
+description = "Safety Firewall for TALON: shell AST/token risk analyzer, bilingual Arabic/English UI guard, focus-lock engine, human takeover kill-switch, and HMAC-SHA256 two-phase confirmation gate."
 
 [dependencies]
 talon-core = { path = "../talon-core" }

@@ -16,6 +16,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", rc_path.display());
     println!("cargo:rerun-if-changed={}", manifest_path.display());
     println!("cargo:rerun-if-changed={}", icon_path.display());
+    println!("cargo:rerun-if-env-changed=RC");
+    println!("cargo:rerun-if-env-changed=WINDRES");
 
     if !rc_path.is_file() || !icon_path.is_file() {
         return;

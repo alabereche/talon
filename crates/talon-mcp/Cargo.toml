@@ -3,7 +3,7 @@ name = "talon-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "MCP JSON-RPC 2.0 protocol handler, 22-tool computer-use registry, dual-framing stdio transport, and unified TalonEngine orchestrator for TALON."
+description = "MCP JSON-RPC 2.0 protocol handler, 25-tool computer-use registry, dual-framing stdio transport, and unified TalonEngine orchestrator for TALON."
 
 [dependencies]
 talon-core = { path = "../talon-core" }

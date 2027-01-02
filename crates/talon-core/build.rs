@@ -40,6 +40,8 @@ fn main() {
         let cc_ok = Command::new(&cl)
             .arg("/nologo")
             .arg("/O2")
+            .arg("/W3")
+            .arg("/GS")
             .arg("/std:c11")
             .arg("/c")
             .arg(format!("/I{}", native_dir.display()))
@@ -90,9 +92,16 @@ fn main() {
     let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
 
     let mut cc_cmd = Command::new(&cc);
-    cc_cmd.arg("-O3").arg("-std=c11");
+    cc_cmd
+        .arg("-O3")
+        .arg("-std=c11")
+        .arg("-Wall")
+        .arg("-Wextra");
     if target_os != "windows" {
-        cc_cmd.arg("-fPIC");
+        cc_cmd
+            .arg("-fPIC")
+            .arg("-fstack-protector-strong")
+            .arg("-D_FORTIFY_SOURCE=2");
     }
     let cc_status = cc_cmd
         .arg("-I")

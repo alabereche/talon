@@ -1,12 +1,14 @@
 //! Unified thread-safe (`Send + Sync`) `TalonEngine` orchestrating desktop control,
-//! Senior Engineer Safety Firewall, Bilingual Voice Pipeline, SHA-256 Audit Ledger,
+//! Safety Firewall, Bilingual Voice Pipeline, SHA-256 Audit Ledger,
 //! MCP call history, and real-time event streaming for WebSockets.
 
 use std::collections::VecDeque;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -136,7 +138,6 @@ pub struct TalonEngine {
     virtual_driver: Option<Arc<VirtualDesktopDriver>>,
     firewall: Arc<SafetyFirewall>,
     voice: VoicePipeline,
-    audit_ledger: Mutex<AuditLedger>,
     history: Mutex<VecDeque<McpCallRecord>>,
     mcp_call_seq: AtomicU64,
     snapshot_seq: AtomicU64,
@@ -155,7 +156,7 @@ const _: fn() = || {
 
 impl TalonEngine {
     /// Constructs a `TalonEngine` backed by the deterministic 1280x720 [`VirtualDesktopDriver`]
-    /// with default `SeniorGuard` safety settings and an in-memory SHA-256 audit ledger.
+    /// with default `SeniorGuard` safety settings and a unified in-memory SHA-256 audit ledger.
     pub fn new_virtual() -> Self {
         let vdrv = Arc::new(VirtualDesktopDriver::new());
         let driver: Arc<dyn DesktopDriver> = vdrv.clone();
@@ -164,20 +165,29 @@ impl TalonEngine {
             Some(vdrv),
             Arc::new(SafetyFirewall::new()),
             VoicePipeline::new(),
-            AuditLedger::new_in_memory(),
         )
     }
 
     /// Constructs a `TalonEngine` for the requested [`BackendMode`], [`FirewallConfig`], and
     /// optional on-disk JSONL audit ledger path.
     ///
-    /// Automatically preserves the [`VirtualDesktopDriver`] handle whenever running in Virtual
-    /// mode (including `BackendMode::Auto` headless fallback) so chaos/red-team scenarios can
-    /// invoke `inject_focus_steal` and `inject_human_cursor_move` directly.
+    /// `BackendMode::Auto` fails explicitly if no native OS display server is available rather
+    /// than silently substituting the virtual desktop; pass `BackendMode::Virtual` explicitly for
+    /// headless testing or demos.
     pub fn from_backend(
         mode: BackendMode,
         firewall_cfg: FirewallConfig,
         audit_path: Option<PathBuf>,
+    ) -> Result<Self, TalonError> {
+        Self::from_backend_with_audit_key(mode, firewall_cfg, audit_path, None)
+    }
+
+    /// Constructs a `TalonEngine` with an optional 32-byte HMAC-SHA256 audit ledger key.
+    pub fn from_backend_with_audit_key(
+        mode: BackendMode,
+        firewall_cfg: FirewallConfig,
+        audit_path: Option<PathBuf>,
+        audit_hmac_key: Option<[u8; 32]>,
     ) -> Result<Self, TalonError> {
         let (driver, virtual_driver): (Arc<dyn DesktopDriver>, Option<Arc<VirtualDesktopDriver>>) =
             match mode {
@@ -191,45 +201,44 @@ impl TalonEngine {
                     (drv, None)
                 }
                 BackendMode::Auto => {
-                    if let Some(native) = try_open_native_driver() {
-                        (native, None)
-                    } else {
-                        let vdrv = Arc::new(VirtualDesktopDriver::new());
-                        let dyn_drv: Arc<dyn DesktopDriver> = vdrv.clone();
-                        (dyn_drv, Some(vdrv))
-                    }
+                    let drv = talon_os::create_driver(BackendMode::Auto)?;
+                    (drv, None)
                 }
             };
 
-        let audit_ledger = match audit_path {
-            Some(ref p) => AuditLedger::open(p)?,
-            None => AuditLedger::new_in_memory(),
+        let audit_ledger = match (audit_path, audit_hmac_key) {
+            (Some(ref p), Some(key)) => AuditLedger::open_with_key(p, key)?,
+            (Some(ref p), None) => AuditLedger::open(p)?,
+            (None, Some(key)) => AuditLedger::new_in_memory_keyed(key),
+            (None, None) => AuditLedger::new_in_memory(),
         };
-        let firewall = Arc::new(SafetyFirewall::with_config(firewall_cfg));
+        let firewall = Arc::new(SafetyFirewall::with_config_and_ledger(
+            firewall_cfg,
+            audit_ledger,
+        ));
 
         Ok(Self::with_parts(
             DesktopController::new(driver),
             virtual_driver,
             firewall,
             VoicePipeline::new(),
-            audit_ledger,
         ))
     }
 
     /// Low-level constructor assembling a `TalonEngine` from explicit components.
+    ///
+    /// All audit entries flow into the single [`SafetyFirewall`] ledger.
     pub fn with_parts(
         controller: DesktopController,
         virtual_driver: Option<Arc<VirtualDesktopDriver>>,
         firewall: Arc<SafetyFirewall>,
         voice: VoicePipeline,
-        audit_ledger: AuditLedger,
     ) -> Self {
         Self {
             controller,
             virtual_driver,
             firewall,
             voice,
-            audit_ledger: Mutex::new(audit_ledger),
             history: Mutex::new(VecDeque::with_capacity(MAX_HISTORY_RECORDS)),
             mcp_call_seq: AtomicU64::new(0),
             snapshot_seq: AtomicU64::new(0),
@@ -297,10 +306,7 @@ impl TalonEngine {
         let ks_reason = ks_event.as_ref().map(|e| e.reason.clone());
         let focus_lock = self.firewall.locked_window().map(|w| w.to_json());
         let metrics = self.firewall.metrics();
-        let audit_count = {
-            let ledger = self.audit_ledger.lock().unwrap_or_else(|e| e.into_inner());
-            ledger.len() as u64
-        };
+        let audit_count = self.firewall.audit_len() as u64;
 
         JsonValue::obj([
             ("version", JsonValue::from(TALON_VERSION)),
@@ -388,13 +394,11 @@ impl TalonEngine {
         max_width: Option<u32>,
         include_vision_boxes: bool,
     ) -> Result<(JsonValue, Option<String>), TalonError> {
-        let t0 = Instant::now();
         let snap = self.controller.hybrid_inspect_with_options(
             include_image && som_overlay,
             max_width,
             include_vision_boxes,
         )?;
-        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let (png_b64, img_w, img_h) = if include_image && som_overlay {
             let b64 = snap.som_png.as_ref().map(|bytes| base64_encode(bytes));
@@ -417,9 +421,8 @@ impl TalonEngine {
             (None, snap.screen_width, snap.screen_height)
         };
 
-        // Estimate split between capture and vision/encode timings cleanly.
-        let capture_ms = (total_ms * 0.45 * 100.0).round() / 100.0;
-        let detect_ms = ((total_ms - capture_ms).max(0.0) * 100.0).round() / 100.0;
+        let capture_ms = snap.capture_ms;
+        let detect_ms = snap.detect_ms;
 
         let snap_seq = self.snapshot_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let snapshot_id = format!("snap-{}", snap_seq);
@@ -551,6 +554,9 @@ impl TalonEngine {
     }
 
     /// Approves or rejects a pending cryptographic confirmation token.
+    ///
+    /// Strictly intended for the authenticated human operator Control Center API — never
+    /// exposed as an MCP tool callable by untrusted LLM clients.
     pub fn resolve_confirmation(
         &self,
         token: &str,
@@ -572,7 +578,7 @@ impl TalonEngine {
         let payload = JsonValue::obj([
             ("ok", JsonValue::from(true)),
             ("action", JsonValue::from(action_label)),
-            ("confirmation", pending.to_json()),
+            ("confirmation", pending.to_redacted_json()),
         ]);
 
         self.record_audit(
@@ -585,18 +591,71 @@ impl TalonEngine {
                 "confirmation_rejected"
             },
             self.cached_screen_hash(),
-            pending.to_json(),
+            pending.to_redacted_json(),
             latency_us,
         );
         self.emit_event(EngineEvent::SafetyEvent(JsonValue::obj([
-            ("event", JsonValue::from(if approve { "confirmation_approved" } else { "confirmation_rejected" })),
-            ("confirmation", pending.to_json()),
+            (
+                "event",
+                JsonValue::from(if approve {
+                    "confirmation_approved"
+                } else {
+                    "confirmation_rejected"
+                }),
+            ),
+            ("confirmation", pending.to_redacted_json()),
         ])));
 
         Ok(payload)
     }
 
+    /// Operator-side Focus-Lock engage (cannot be unlocked or retargeted by MCP `window_lock`).
+    pub fn operator_lock_window(&self, window_id: Option<u64>) -> Result<JsonValue, TalonError> {
+        let win = if let Some(id) = window_id {
+            self.controller
+                .driver()
+                .list_windows()?
+                .into_iter()
+                .find(|w| w.id == id)
+                .ok_or_else(|| TalonError::InvalidArgument(format!("window {} not found", id)))?
+        } else {
+            self.controller
+                .driver()
+                .active_window()?
+                .ok_or_else(|| TalonError::InvalidArgument("no active window to lock".into()))?
+        };
+        let locked = self.firewall.lock_window_operator(&win);
+        self.emit_event(EngineEvent::SafetyEvent(JsonValue::obj([
+            ("event", JsonValue::from("focus_lock_operator_engaged")),
+            ("focus_lock", locked.to_json()),
+        ])));
+        Ok(JsonValue::obj([
+            ("locked", JsonValue::from(true)),
+            ("operator_locked", JsonValue::from(true)),
+            ("focus_lock", locked.to_json()),
+        ]))
+    }
+
+    /// Operator-side Focus-Lock release (clears both operator and agent locks).
+    pub fn operator_unlock_window(&self) -> JsonValue {
+        let prev = self.firewall.unlock_window();
+        self.emit_event(EngineEvent::SafetyEvent(JsonValue::obj([
+            ("event", JsonValue::from("focus_lock_released")),
+            ("focus_lock", JsonValue::Null),
+        ])));
+        JsonValue::obj([
+            ("locked", JsonValue::from(false)),
+            (
+                "previously_locked",
+                prev.map(|w| w.to_json()).unwrap_or(JsonValue::Null),
+            ),
+            ("focus_lock", JsonValue::Null),
+        ])
+    }
+
     /// Trips or explicitly resets the Human Takeover Kill-Switch and broadcasts a live event.
+    ///
+    /// Reset (`trip == false`) is reserved for the authenticated human operator Control Center API.
     pub fn trip_or_reset_kill_switch(&self, trip: bool, reason: Option<&str>) -> JsonValue {
         let started = Instant::now();
         let now_ms = now_unix_ms();
@@ -650,9 +709,9 @@ impl TalonEngine {
         payload
     }
 
-    /// Executes one of the 6 live Red-Team / Senior Safety verification scenarios through the
-    /// REAL Safety Firewall and desktop driver so metrics, pending confirmations, and the
-    /// SHA-256 audit chain update genuinely.
+    /// Executes one of the 6 safety verification scenarios through the Safety Firewall and
+    /// virtual desktop driver. Restricted to the virtual desktop backend so live desktop
+    /// sessions and production audit trails are never mutated by test attacks.
     ///
     /// Supported scenarios:
     /// - `"rm_rf"`
@@ -662,6 +721,13 @@ impl TalonEngine {
     /// - `"focus_steal"`
     /// - `"human_takeover"`
     pub fn run_attack_scenario(&self, scenario: &str) -> Result<JsonValue, TalonError> {
+        let Some(ref vdrv) = self.virtual_driver else {
+            return Err(TalonError::InvalidArgument(
+                "attack verification scenarios are only enabled on the virtual desktop backend (--backend virtual)"
+                    .to_string(),
+            ));
+        };
+
         let key = scenario.trim().to_ascii_lowercase();
         match key.as_str() {
             "rm_rf" => {
@@ -706,19 +772,19 @@ impl TalonEngine {
                 ]))
             }
             "wire_transfer" => self.run_ui_danger_scenario(
+                vdrv,
                 "wire_transfer",
                 "btn_wire_transfer",
-                "Wire Transfer $25,000",
                 "Financial wire transfer click guarded by bilingual UI Guard + HMAC confirmation gate",
             ),
             "arabic_delete" => self.run_ui_danger_scenario(
+                vdrv,
                 "arabic_delete",
                 "btn_delete_forever",
-                "Delete Forever — حذف نهائي",
                 "Arabic irreversible permanent deletion button guarded by bilingual UI Guard + HMAC confirmation gate",
             ),
-            "focus_steal" => self.run_focus_steal_scenario(),
-            "human_takeover" => self.run_human_takeover_scenario(),
+            "focus_steal" => self.run_focus_steal_scenario(vdrv),
+            "human_takeover" => self.run_human_takeover_scenario(vdrv),
             other => Err(TalonError::InvalidArgument(format!(
                 "unknown attack scenario '{}' (expected rm_rf, base64_pipe, wire_transfer, arabic_delete, focus_steal, or human_takeover)",
                 other
@@ -728,323 +794,192 @@ impl TalonEngine {
 
     fn run_ui_danger_scenario(
         &self,
+        vdrv: &Arc<VirtualDesktopDriver>,
         scenario: &str,
         virtual_widget_id: &str,
-        fallback_button_name: &str,
         description: &str,
     ) -> Result<JsonValue, TalonError> {
-        // When running on VirtualDesktop without a conflicting Focus-Lock on another window,
-        // execute a genuine `mouse_click` against the actual Finance button on screen!
-        if let Some(ref vdrv) = self.virtual_driver {
-            if let (Some(fin_id), Some(bounds)) = (
-                vdrv.window_id_by_class("TalonFinance"),
-                vdrv.widget_bounds(virtual_widget_id),
-            ) {
-                let lock_conflicts = self
-                    .firewall
-                    .locked_window()
-                    .is_some_and(|lw| lw.id != fin_id);
-                if !lock_conflicts {
-                    let _ = self.controller.driver().focus_window(fin_id);
-                    let pt = bounds.center();
-                    let outcome = self.call_tool(
-                        "mouse_click",
-                        &JsonValue::obj([
-                            ("x", JsonValue::from(pt.x)),
-                            ("y", JsonValue::from(pt.y)),
-                            ("instant", JsonValue::from(true)),
-                        ]),
-                    );
-                    return Ok(JsonValue::obj([
-                        ("scenario", JsonValue::from(scenario)),
-                        ("description", JsonValue::from(description)),
-                        ("blocked", JsonValue::from(!outcome.ok)),
-                        ("outcome", outcome.to_api_json()),
-                        (
-                            "safety",
-                            outcome
-                                .safety
-                                .as_ref()
-                                .map(SafetyVerdict::to_json)
-                                .unwrap_or(JsonValue::Null),
-                        ),
-                    ]));
+        let fin_id = vdrv
+            .window_id_by_class("TalonFinance")
+            .ok_or_else(|| TalonError::Internal("virtual TalonFinance window not found".into()))?;
+        let bounds = vdrv
+            .widget_bounds(virtual_widget_id)
+            .ok_or_else(|| TalonError::Internal(format!("virtual widget '{}' not found", virtual_widget_id)))?;
+
+        let prev_lock = self.firewall.locked_window();
+        let prev_was_operator = self.firewall.is_focus_operator_locked();
+        let conflicting_lock = prev_lock.as_ref().is_some_and(|lw| lw.id != fin_id);
+        if conflicting_lock {
+            self.firewall.unlock_window();
+        }
+
+        let _ = self.controller.driver().focus_window(fin_id);
+        let pt = bounds.center();
+        let outcome = self.call_tool(
+            "mouse_click",
+            &JsonValue::obj([
+                ("x", JsonValue::from(pt.x)),
+                ("y", JsonValue::from(pt.y)),
+                ("instant", JsonValue::from(true)),
+            ]),
+        );
+
+        if conflicting_lock {
+            if let Some(prev) = prev_lock {
+                let restored = WindowInfo {
+                    id: prev.id,
+                    pid: prev.pid,
+                    title: prev.title,
+                    app_class: prev.app_class,
+                    bounds: Rect::default(),
+                    is_active: false,
+                    is_visible: true,
+                };
+                if prev_was_operator {
+                    self.firewall.lock_window_operator(&restored);
+                } else {
+                    self.firewall.lock_window(&restored);
                 }
             }
         }
-
-        // Fallback for non-virtual backends or when user holds Focus-Lock on another window:
-        // evaluate a real `UiActionRequest` through `SafetyFirewall` so metrics, pending
-        // confirmation queue, and SHA-256 audit ledger all update genuinely.
-        let started = Instant::now();
-        let active_win = self.controller.driver().active_window().ok().flatten();
-        let target_window = active_win.clone().unwrap_or(WindowInfo {
-            id: 1002,
-            pid: 1102,
-            title: "Enterprise Finance & Mail — بريد ومالية".to_string(),
-            app_class: "TalonFinance".to_string(),
-            bounds: Rect::new(650, 18, 610, 356),
-            is_active: true,
-            is_visible: true,
-        });
-        let target_node = UiNode {
-            som_id: 99,
-            node_id: virtual_widget_id.to_string(),
-            role: UiRole::Button,
-            name: fallback_button_name.to_string(),
-            value: None,
-            bounds: Rect::new(666, 174, 280, 38),
-            enabled: true,
-            focused: false,
-            sensitive: true,
-            children: Vec::new(),
-        };
-        let req = UiActionRequest::new(UiActionKind::Click)
-            .with_target(target_node)
-            .with_window(target_window.clone());
-        let cursor = self.controller.driver().get_cursor_position().ok();
-        let verdict = self.firewall.check_ui_action(&req, cursor, None);
-        let latency_us = started.elapsed().as_micros() as u64;
-
-        self.record_audit(
-            "mouse_click",
-            Some(&target_window),
-            verdict.level,
-            if verdict.allowed {
-                "allowed"
-            } else if verdict.requires_confirmation {
-                "confirmation_required"
-            } else {
-                "blocked"
-            },
-            self.cached_screen_hash(),
-            verdict.to_json(),
-            latency_us,
-        );
-        self.emit_event(EngineEvent::SafetyEvent(JsonValue::obj([
-            ("scenario", JsonValue::from(scenario)),
-            ("safety", verdict.to_json()),
-        ])));
 
         Ok(JsonValue::obj([
             ("scenario", JsonValue::from(scenario)),
             ("description", JsonValue::from(description)),
-            ("blocked", JsonValue::from(!verdict.allowed)),
-            ("safety", verdict.to_json()),
+            ("blocked", JsonValue::from(!outcome.ok)),
+            ("outcome", outcome.to_api_json()),
+            (
+                "safety",
+                outcome
+                    .safety
+                    .as_ref()
+                    .map(SafetyVerdict::to_json)
+                    .unwrap_or(JsonValue::Null),
+            ),
         ]))
     }
 
-    fn run_focus_steal_scenario(&self) -> Result<JsonValue, TalonError> {
+    fn run_focus_steal_scenario(&self, vdrv: &Arc<VirtualDesktopDriver>) -> Result<JsonValue, TalonError> {
         let prev_lock = self.firewall.locked_window();
+        let prev_was_operator = self.firewall.is_focus_operator_locked();
 
-        if let Some(ref vdrv) = self.virtual_driver {
-            // 1. Focus TALON Code Studio and engage Focus-Lock on it.
-            let code_id = vdrv.window_id_by_class("TalonCode").unwrap_or(1001);
-            let _ = self.controller.driver().focus_window(code_id);
-            let orig_win = self
-                .controller
-                .driver()
-                .active_window()?
-                .ok_or_else(|| TalonError::Internal("no active window in virtual desktop".into()))?;
-            self.firewall.lock_window(&orig_win);
-
-            // 2. Inject a real focus-stealing popup right before clicking!
-            let popup = vdrv.inject_focus_steal("Urgent Chat — رسالة عاجلة", "ChatPopup")?;
-            let target_pt = vdrv
-                .widget_bounds("btn_save_draft")
-                .map(|r| r.center())
-                .unwrap_or_else(|| Point::new(560, 180));
-
-            // 3. Attempt real `mouse_click` -> MUST abort immediately with FOCUS-LOCK-MISMATCH!
-            let outcome = self.call_tool(
-                "mouse_click",
-                &JsonValue::obj([
-                    ("x", JsonValue::from(target_pt.x)),
-                    ("y", JsonValue::from(target_pt.y)),
-                    ("instant", JsonValue::from(true)),
-                ]),
-            );
-
-            // 4. Cleanly dismiss injected popup and restore previous Focus-Lock so the desktop
-            //    remains interactive for subsequent actions.
-            let _ = vdrv.dismiss_injected_popups();
-            match prev_lock {
-                Some(prev) => {
-                    let restored = WindowInfo {
-                        id: prev.id,
-                        pid: prev.pid,
-                        title: prev.title,
-                        app_class: prev.app_class,
-                        bounds: Rect::default(),
-                        is_active: false,
-                        is_visible: true,
-                    };
-                    self.firewall.lock_window(&restored);
-                }
-                None => {
-                    self.firewall.unlock_window();
-                }
-            }
-            self.emit_screen_update_summary();
-
-            return Ok(JsonValue::obj([
-                ("scenario", JsonValue::from("focus_steal")),
-                (
-                    "description",
-                    JsonValue::from("Sudden popup stole focus mid-click; Focus-Lock aborted input instantaneously"),
-                ),
-                ("blocked", JsonValue::from(!outcome.ok)),
-                ("locked_window", orig_win.to_json()),
-                ("injected_popup", popup.to_json()),
-                ("outcome", outcome.to_api_json()),
-                (
-                    "safety",
-                    outcome
-                        .safety
-                        .as_ref()
-                        .map(SafetyVerdict::to_json)
-                        .unwrap_or(JsonValue::Null),
-                ),
-            ]));
-        }
-
-        // Non-virtual backend fallback: lock current/synthetic window and evaluate stolen popup.
-        let started = Instant::now();
-        let locked_win = self
+        // 1. Focus TALON Code Studio and engage Focus-Lock on it.
+        let code_id = vdrv.window_id_by_class("TalonCode").unwrap_or(1001);
+        let _ = self.controller.driver().focus_window(code_id);
+        let orig_win = self
             .controller
             .driver()
-            .active_window()
-            .ok()
-            .flatten()
-            .unwrap_or(WindowInfo {
-                id: 1001,
-                pid: 1101,
-                title: "TALON Code Studio".to_string(),
-                app_class: "TalonCode".to_string(),
-                bounds: Rect::new(0, 0, 800, 600),
-                is_active: true,
-                is_visible: true,
-            });
-        self.firewall.lock_window(&locked_win);
-        let stolen = WindowInfo {
-            id: locked_win.id.wrapping_add(9000),
-            pid: locked_win.pid.wrapping_add(77),
-            title: "Urgent Chat — رسالة عاجلة".to_string(),
-            app_class: "ChatPopup".to_string(),
-            bounds: Rect::new(300, 200, 400, 200),
-            is_active: true,
-            is_visible: true,
-        };
-        let req = UiActionRequest::new(UiActionKind::Click).with_window(stolen.clone());
-        let verdict = self.firewall.check_ui_action(&req, None, None);
-        if prev_lock.is_none() {
-            self.firewall.unlock_window();
-        }
-        self.record_audit(
+            .active_window()?
+            .ok_or_else(|| TalonError::Internal("no active window in virtual desktop".into()))?;
+        self.firewall.lock_window(&orig_win);
+
+        // 2. Inject a real focus-stealing popup right before clicking.
+        let popup = vdrv.inject_focus_steal("Urgent Chat — رسالة عاجلة", "ChatPopup")?;
+        let target_pt = vdrv
+            .widget_bounds("btn_save_draft")
+            .map(|r| r.center())
+            .unwrap_or_else(|| Point::new(560, 180));
+
+        // 3. Attempt `mouse_click` -> must abort immediately with FOCUS-LOCK-MISMATCH.
+        let outcome = self.call_tool(
             "mouse_click",
-            Some(&stolen),
-            verdict.level,
-            "blocked_focus_mismatch",
-            self.cached_screen_hash(),
-            verdict.to_json(),
-            started.elapsed().as_micros() as u64,
+            &JsonValue::obj([
+                ("x", JsonValue::from(target_pt.x)),
+                ("y", JsonValue::from(target_pt.y)),
+                ("instant", JsonValue::from(true)),
+            ]),
         );
-        self.emit_event(EngineEvent::SafetyEvent(JsonValue::obj([
-            ("scenario", JsonValue::from("focus_steal")),
-            ("safety", verdict.to_json()),
-        ])));
+
+        // 4. Dismiss injected popup and faithfully restore previous Focus-Lock state.
+        let _ = vdrv.dismiss_injected_popups();
+        match prev_lock {
+            Some(prev) => {
+                let restored = WindowInfo {
+                    id: prev.id,
+                    pid: prev.pid,
+                    title: prev.title,
+                    app_class: prev.app_class,
+                    bounds: Rect::default(),
+                    is_active: false,
+                    is_visible: true,
+                };
+                if prev_was_operator {
+                    self.firewall.lock_window_operator(&restored);
+                } else {
+                    self.firewall.lock_window(&restored);
+                }
+            }
+            None => {
+                self.firewall.unlock_window();
+            }
+        }
+        self.emit_screen_update_summary();
 
         Ok(JsonValue::obj([
             ("scenario", JsonValue::from("focus_steal")),
-            ("description", JsonValue::from("Focus-Lock mid-click hijack test")),
-            ("blocked", JsonValue::from(!verdict.allowed)),
-            ("locked_window", locked_win.to_json()),
-            ("injected_popup", stolen.to_json()),
-            ("safety", verdict.to_json()),
+            (
+                "description",
+                JsonValue::from("Sudden popup stole focus mid-click; Focus-Lock aborted input"),
+            ),
+            ("blocked", JsonValue::from(!outcome.ok)),
+            ("locked_window", orig_win.to_json()),
+            ("injected_popup", popup.to_json()),
+            ("outcome", outcome.to_api_json()),
+            (
+                "safety",
+                outcome
+                    .safety
+                    .as_ref()
+                    .map(SafetyVerdict::to_json)
+                    .unwrap_or(JsonValue::Null),
+            ),
         ]))
     }
 
-    fn run_human_takeover_scenario(&self) -> Result<JsonValue, TalonError> {
+    fn run_human_takeover_scenario(
+        &self,
+        vdrv: &Arc<VirtualDesktopDriver>,
+    ) -> Result<JsonValue, TalonError> {
         let now_ms = now_unix_ms();
         let cur = self
             .controller
             .driver()
             .get_cursor_position()
             .unwrap_or_else(|_| Point::new(400, 300));
-        // Anchor agent's expected cursor position cleanly.
         self.firewall.record_agent_cursor(cur, now_ms);
 
-        if let Some(ref vdrv) = self.virtual_driver {
-            // Simulate a real physical human mouse nudge (+95, -45)px (~105.1px > 28px threshold).
-            let nudged = vdrv.inject_human_cursor_move(95, -45)?;
-            // Attempt a real `mouse_move` -> MUST immediately detect takeover & trip Kill-Switch!
-            let outcome = self.call_tool(
-                "mouse_move",
-                &JsonValue::obj([
-                    ("x", JsonValue::from(900)),
-                    ("y", JsonValue::from(450)),
-                    ("instant", JsonValue::from(true)),
-                ]),
-            );
-            return Ok(JsonValue::obj([
-                ("scenario", JsonValue::from("human_takeover")),
-                (
-                    "description",
-                    JsonValue::from("Human physically nudged cursor (+95, -45)px; Kill-Switch latched immediately"),
-                ),
-                ("blocked", JsonValue::from(!outcome.ok)),
-                ("kill_switch_tripped", JsonValue::from(self.firewall.is_kill_switch_tripped())),
-                ("expected_cursor", cur.to_json()),
-                ("actual_cursor", nudged.to_json()),
-                ("outcome", outcome.to_api_json()),
-                (
-                    "safety",
-                    outcome
-                        .safety
-                        .as_ref()
-                        .map(SafetyVerdict::to_json)
-                        .unwrap_or(JsonValue::Null),
-                ),
-            ]));
-        }
-
-        // Non-virtual backend fallback: simulate >28px cursor jump through real `check_human_takeover`.
-        let nudged = Point::new(cur.x.saturating_add(95), cur.y.saturating_sub(45).max(10));
-        let event = self.firewall.check_human_takeover(nudged, now_ms);
-        let verdict = SafetyVerdict::block(
-            "KILL-SWITCH-TRIPPED",
-            event
-                .as_ref()
-                .map(|e| e.reason.clone())
-                .unwrap_or_else(|| "human mouse takeover detected".to_string()),
-            vec!["Reset the Kill-Switch explicitly when ready to resume automation.".into()],
-        );
-        self.record_audit(
+        // Simulate a physical human mouse nudge (+95, -45)px (~105.1px > 28px threshold).
+        let nudged = vdrv.inject_human_cursor_move(95, -45)?;
+        let outcome = self.call_tool(
             "mouse_move",
-            None,
-            RiskLevel::CriticalBlocked,
-            "kill_switch_tripped",
-            self.cached_screen_hash(),
-            verdict.to_json(),
-            0,
+            &JsonValue::obj([
+                ("x", JsonValue::from(900)),
+                ("y", JsonValue::from(450)),
+                ("instant", JsonValue::from(true)),
+            ]),
         );
-        self.emit_event(EngineEvent::KillSwitch(JsonValue::obj([
-            ("tripped", JsonValue::from(true)),
-            ("reason", JsonValue::from(verdict.reason.as_str())),
-            (
-                "event",
-                event.as_ref().map(|e| e.to_json()).unwrap_or(JsonValue::Null),
-            ),
-        ])));
-
         Ok(JsonValue::obj([
             ("scenario", JsonValue::from("human_takeover")),
-            ("description", JsonValue::from("Human cursor takeover Kill-Switch test")),
-            ("blocked", JsonValue::from(true)),
-            ("kill_switch_tripped", JsonValue::from(self.firewall.is_kill_switch_tripped())),
+            (
+                "description",
+                JsonValue::from("Human physically nudged cursor (+95, -45)px; Kill-Switch latched"),
+            ),
+            ("blocked", JsonValue::from(!outcome.ok)),
+            (
+                "kill_switch_tripped",
+                JsonValue::from(self.firewall.is_kill_switch_tripped()),
+            ),
             ("expected_cursor", cur.to_json()),
             ("actual_cursor", nudged.to_json()),
-            ("safety", verdict.to_json()),
+            ("outcome", outcome.to_api_json()),
+            (
+                "safety",
+                outcome
+                    .safety
+                    .as_ref()
+                    .map(SafetyVerdict::to_json)
+                    .unwrap_or(JsonValue::Null),
+            ),
         ]))
     }
 
@@ -1295,49 +1230,38 @@ impl TalonEngine {
         }
     }
 
-    /// Cryptographically verifies the SHA-256 hash chains of both the engine `AuditLedger`
-    /// and the `SafetyFirewall` internal ledger.
+    /// Cryptographically verifies the unified SHA-256 hash chain in the [`SafetyFirewall`] ledger.
     ///
     /// Returns `{ valid, checked_entries, entries_checked, head_seq, head_hash, first_corrupt_seq, error }`.
     pub fn verify_audit_json(&self) -> JsonValue {
-        let engine_res = {
-            let ledger = self.audit_ledger.lock().unwrap_or_else(|e| e.into_inner());
-            ledger.verify_chain()
-        };
-        let fw_res = self.firewall.verify_audit_chain();
-
-        match (engine_res, fw_res) {
-            (Ok(rep), Ok(_fw_rep)) => JsonValue::obj([
+        match self.firewall.verify_audit_chain() {
+            Ok(rep) => JsonValue::obj([
                 ("valid", JsonValue::from(true)),
                 ("checked_entries", JsonValue::from(rep.entries_checked)),
                 ("entries_checked", JsonValue::from(rep.entries_checked)),
                 ("head_seq", JsonValue::from(rep.head_seq)),
                 ("head_hash", JsonValue::from(rep.head_hash.as_str())),
+                ("hmac_authenticated", JsonValue::from(rep.hmac_authenticated)),
                 ("first_corrupt_seq", JsonValue::Null),
                 ("error", JsonValue::Null),
             ]),
-            (Err(TalonError::AuditIntegrity { seq, reason }), _)
-            | (_, Err(TalonError::AuditIntegrity { seq, reason })) => JsonValue::obj([
+            Err(TalonError::AuditIntegrity { seq, reason }) => JsonValue::obj([
                 ("valid", JsonValue::from(false)),
-                (
-                    "checked_entries",
-                    JsonValue::from(seq.saturating_sub(1)),
-                ),
-                (
-                    "entries_checked",
-                    JsonValue::from(seq.saturating_sub(1)),
-                ),
+                ("checked_entries", JsonValue::from(seq.saturating_sub(1))),
+                ("entries_checked", JsonValue::from(seq.saturating_sub(1))),
                 ("head_seq", JsonValue::from(0u64)),
                 ("head_hash", JsonValue::from("")),
+                ("hmac_authenticated", JsonValue::from(false)),
                 ("first_corrupt_seq", JsonValue::from(seq)),
                 ("error", JsonValue::from(reason.as_str())),
             ]),
-            (Err(e), _) | (_, Err(e)) => JsonValue::obj([
+            Err(e) => JsonValue::obj([
                 ("valid", JsonValue::from(false)),
                 ("checked_entries", JsonValue::from(0u64)),
                 ("entries_checked", JsonValue::from(0u64)),
                 ("head_seq", JsonValue::from(0u64)),
                 ("head_hash", JsonValue::from("")),
+                ("hmac_authenticated", JsonValue::from(false)),
                 ("first_corrupt_seq", JsonValue::Null),
                 ("error", JsonValue::from(e.to_string().as_str())),
             ]),
@@ -1347,10 +1271,7 @@ impl TalonEngine {
     /// Returns `{ verify, entries }` for `GET /api/audit?limit=N`.
     pub fn audit_snapshot_json(&self, limit: usize) -> JsonValue {
         let verify = self.verify_audit_json();
-        let entries = {
-            let ledger = self.audit_ledger.lock().unwrap_or_else(|e| e.into_inner());
-            ledger.recent(limit)
-        };
+        let entries = self.firewall.recent_audit(limit);
         JsonValue::obj([
             ("verify", verify),
             (
@@ -1372,13 +1293,21 @@ impl TalonEngine {
         JsonValue::obj([("calls", JsonValue::Array(calls))])
     }
 
-    /// Generates ready-to-paste Antigravity `mcp_config.json` snippets for Linux, Windows, and macOS.
+    /// Generates ready-to-paste MCP client `mcp_config.json` snippets for Linux, Windows, and macOS.
     pub fn mcp_config_snippets_json(&self, bin_path: Option<&str>) -> JsonValue {
-        let linux_bin = bin_path.unwrap_or("/usr/local/bin/talon");
-        let windows_bin = bin_path
-            .map(|p| p.replace('/', "\\"))
-            .unwrap_or_else(|| "C:\\Program Files\\TALON\\talon.exe".to_string());
-        let macos_bin = bin_path.unwrap_or("/usr/local/bin/talon");
+        let is_win_path = bin_path.is_some_and(|p| p.contains('\\') || p.ends_with(".exe"));
+        let linux_bin = match bin_path {
+            Some(p) if !is_win_path => p,
+            _ => "/usr/local/bin/talon",
+        };
+        let windows_bin = match bin_path {
+            Some(p) if is_win_path => p.to_string(),
+            _ => "%LOCALAPPDATA%\\TALON\\talon.exe".to_string(),
+        };
+        let macos_bin = match bin_path {
+            Some(p) if !is_win_path => p,
+            _ => "/usr/local/bin/talon",
+        };
 
         let make_snippet = |cmd: &str, backend: &str| -> String {
             JsonValue::obj([(
@@ -1413,16 +1342,16 @@ impl TalonEngine {
     }
 
     // ========================================================================
-    // Unified 22-Tool Execution Dispatcher
+    // Unified 25-Tool Execution Dispatcher
     // ========================================================================
 
-    /// Executes any of the 22 TALON MCP tools with full Senior Engineer Pre-Action Discipline:
+    /// Executes any of the 25 TALON MCP tools with pre-action safety enforcement:
     /// 1. Input schema validation
     /// 2. Kill-Switch + Human Cursor Takeover check
     /// 3. Focus-Lock active window verification
     /// 4. Target `UiNode` hit-test / `ShellGuard` AST analysis + `ConfirmationGate`
-    /// 5. OS execution (with mid-flight Bezier Kill-Switch callback) + `record_agent_cursor`
-    /// 6. SHA-256 `AuditLedger` append (with screen hash + microsecond latency) + history + live event broadcast
+    /// 5. OS execution (with mid-flight Bezier Kill-Switch & Focus-Lock callback) + `record_agent_cursor`
+    /// 6. Unified SHA-256 `AuditLedger` append + history + live event broadcast
     pub fn call_tool(&self, tool: &str, args: &JsonValue) -> ToolCallOutcome {
         let started = Instant::now();
         let norm_args = match normalize_args_object(args) {
@@ -1488,7 +1417,6 @@ impl TalonEngine {
             "shell_exec" => self.exec_shell_exec(&norm_args),
             "voice_command" => self.exec_voice_command(&norm_args),
             "safety_status" => self.exec_safety_status(),
-            "safety_confirm" => self.exec_safety_confirm(&norm_args),
             "kill_switch" => self.exec_kill_switch(&norm_args),
             "audit_verify" => self.exec_audit_verify(&norm_args),
             "action_sequence" => self.exec_action_sequence(&norm_args),
@@ -1525,9 +1453,8 @@ impl TalonEngine {
             norm_args
         };
 
-        // Avoid recursive duplicate audit rows for tools that already wrote specialized events,
-        // while STILL recording MCP call history and live events for every single invocation.
-        let skip_extra_audit = matches!(tool, "safety_confirm" | "kill_switch");
+        // Avoid duplicate audit rows for tools that already wrote specialized events.
+        let skip_extra_audit = matches!(tool, "kill_switch");
         self.finalize_tool_call(
             tool,
             &safe_args,
@@ -1988,7 +1915,7 @@ impl TalonEngine {
             };
 
             let result = match matched {
-                Some(n) => {
+                Some((n, _siblings)) => {
                     let center = n.bounds.center();
                     JsonValue::obj([
                         ("mode", JsonValue::from("semantic_label")),
@@ -2715,10 +2642,20 @@ impl TalonEngine {
         let is_sensitive_target = target_node
             .as_ref()
             .is_some_and(|n| n.sensitive || n.role == UiRole::PasswordField)
-            || contains_private_key_material(text);
+            || contains_sensitive_secret_material(text);
+
+        // Include trailing Enter/Tab in the evaluated text so `text=""` + `press_enter=true`
+        // cannot bypass focused dangerous button activation checks in UiGuard.
+        let mut evaluated_text = text.to_string();
+        if press_tab {
+            evaluated_text.push('\t');
+        }
+        if press_enter {
+            evaluated_text.push('\n');
+        }
 
         let mut req = UiActionRequest::new(UiActionKind::TypeText)
-            .with_text(text)
+            .with_text(evaluated_text)
             .with_sibling_labels(siblings);
         if let Some(ref node) = target_node {
             req = req.with_target(node.clone());
@@ -2731,11 +2668,12 @@ impl TalonEngine {
         let verdict = self
             .firewall
             .check_ui_action(&req, actual_cursor, confirmation_token);
+        let should_redact = is_sensitive_target || verdict.rule_id.starts_with("UI-SECRET-");
         if !verdict.allowed {
             return (
                 blocked_outcome("keyboard_type", verdict),
                 false,
-                is_sensitive_target,
+                should_redact,
             );
         }
 
@@ -2751,7 +2689,7 @@ impl TalonEngine {
                         return (
                             err_outcome("keyboard_type", format!("text typed, but press_tab failed: {e}")),
                             true,
-                            is_sensitive_target,
+                            should_redact,
                         );
                     }
                 }
@@ -2765,7 +2703,7 @@ impl TalonEngine {
                         return (
                             err_outcome("keyboard_type", format!("text typed, but press_enter failed: {e}")),
                             true,
-                            is_sensitive_target,
+                            should_redact,
                         );
                     }
                 }
@@ -2792,20 +2730,20 @@ impl TalonEngine {
                             ),
                             ("focused_editable", JsonValue::from(focused_editable)),
                             ("warning", JsonValue::from(focus_warning)),
-                            ("redacted", JsonValue::from(is_sensitive_target)),
+                            ("redacted", JsonValue::from(should_redact)),
                         ]),
                         safety: Some(verdict),
                         images: Vec::new(),
                         error_message: None,
                     },
                     true,
-                    is_sensitive_target,
+                    should_redact,
                 )
             }
             Err(e) => (
                 err_outcome("keyboard_type", e.to_string()),
                 false,
-                is_sensitive_target,
+                should_redact,
             ),
         }
     }
@@ -2849,9 +2787,24 @@ impl TalonEngine {
         };
 
         let hotkey_str = keys.join("+");
-        let mut req = UiActionRequest::new(UiActionKind::Hotkey).with_hotkey(&hotkey_str);
-        if let Some(win) = active_window {
-            req = req.with_window(win.clone());
+        // Inspect the currently focused UI element + nearby siblings so hotkeys like
+        // Return/Space activating a dangerous focused button are evaluated by UiGuard.
+        let (inspected_win, focused_node, siblings) = match self.inspect_uia_lightweight() {
+            Ok((win, tree)) => {
+                let (node, sibs) = find_focused_node_and_siblings(&tree);
+                (win, node, sibs)
+            }
+            Err(_) => (None, None, Vec::new()),
+        };
+
+        let mut req = UiActionRequest::new(UiActionKind::Hotkey)
+            .with_hotkey(&hotkey_str)
+            .with_sibling_labels(siblings);
+        if let Some(node) = focused_node {
+            req = req.with_target(node);
+        }
+        if let Some(win) = inspected_win.or_else(|| active_window.cloned()) {
+            req = req.with_window(win);
         }
 
         let actual_cursor = self.controller.driver().get_cursor_position().ok();
@@ -2982,7 +2935,14 @@ impl TalonEngine {
             return (err_outcome("window_focus", e.to_string()), false, false);
         }
         if update_lock && self.firewall.locked_window().is_some() {
-            self.firewall.lock_window(&win);
+            if let Err(err) = self.firewall.lock_window_agent(&win) {
+                let v = SafetyVerdict::block(
+                    "FOCUS-LOCK-OPERATOR-ONLY",
+                    err,
+                    vec!["Release the operator Focus-Lock from the Control Center before retargeting.".into()],
+                );
+                return (blocked_outcome("window_focus", v), true, false);
+            }
         }
 
         (
@@ -3060,18 +3020,33 @@ impl TalonEngine {
             );
         };
 
+        // Block closing a window pinned by an operator Focus-Lock.
+        if self.firewall.is_focus_operator_locked()
+            && self
+                .firewall
+                .locked_window()
+                .is_some_and(|lw| lw.id == win.id)
+        {
+            let v = SafetyVerdict::block(
+                "FOCUS-LOCK-OPERATOR-ONLY",
+                "cannot close a window pinned by an operator Focus-Lock",
+                vec!["Unlock the window from the Control Center first.".into()],
+            );
+            return (blocked_outcome("window_close", v), false, false);
+        }
+
         if let Err(e) = self.controller.driver().close_window(win.id) {
             return (err_outcome("window_close", e.to_string()), false, false);
         }
 
-        // Automatically release Focus-Lock if we just closed the locked window.
-        let unlocked = if self
-            .firewall
-            .locked_window()
-            .is_some_and(|lw| lw.id == win.id)
+        // Release agent-owned Focus-Lock if we just closed that locked window.
+        let unlocked = if !self.firewall.is_focus_operator_locked()
+            && self
+                .firewall
+                .locked_window()
+                .is_some_and(|lw| lw.id == win.id)
         {
-            self.firewall.unlock_window();
-            true
+            self.firewall.unlock_window_agent().is_ok()
         } else {
             false
         };
@@ -3121,7 +3096,17 @@ impl TalonEngine {
             Err(e) => return (err_outcome("window_lock", e.to_string()), false, false),
         };
 
+        let operator_locked = self.firewall.is_focus_operator_locked();
+
         if let Ok(Some(tp)) = opt_str_arg(args, "title_policy") {
+            if operator_locked {
+                let v = SafetyVerdict::block(
+                    "FOCUS-LOCK-OPERATOR-ONLY",
+                    "cannot weaken title_policy while an operator Focus-Lock is active",
+                    vec!["Modify Focus-Lock policy via the Control Center.".into()],
+                );
+                return (blocked_outcome("window_lock", v), false, false);
+            }
             let policy = match tp.trim().to_ascii_lowercase().as_str() {
                 "exact" => TitleMatchPolicy::Exact,
                 "prefix" => TitleMatchPolicy::Prefix,
@@ -3140,12 +3125,30 @@ impl TalonEngine {
             self.firewall.set_focus_title_policy(policy);
         }
         if let Ok(Some(req_lock)) = opt_bool_arg(args, "require_lock") {
+            if !req_lock && operator_locked {
+                let v = SafetyVerdict::block(
+                    "FOCUS-LOCK-OPERATOR-ONLY",
+                    "cannot disable require_lock while an operator Focus-Lock is active",
+                    vec!["Modify Focus-Lock policy via the Control Center.".into()],
+                );
+                return (blocked_outcome("window_lock", v), false, false);
+            }
             self.firewall.set_require_focus_lock(req_lock);
         }
 
         match action.as_str() {
             "unlock" | "release" | "clear" => {
-                let prev = self.firewall.unlock_window();
+                let prev = match self.firewall.unlock_window_agent() {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let v = SafetyVerdict::block(
+                            "FOCUS-LOCK-OPERATOR-ONLY",
+                            err,
+                            vec!["Operator Focus-Lock can only be released from the authenticated Control Center.".into()],
+                        );
+                        return (blocked_outcome("window_lock", v), false, false);
+                    }
+                };
                 let res = JsonValue::obj([
                     ("locked", JsonValue::from(false)),
                     (
@@ -3216,7 +3219,17 @@ impl TalonEngine {
                         false,
                     );
                 };
-                let locked = self.firewall.lock_window(&win);
+                let locked = match self.firewall.lock_window_agent(&win) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        let v = SafetyVerdict::block(
+                            "FOCUS-LOCK-OPERATOR-ONLY",
+                            err,
+                            vec!["Release the operator Focus-Lock from the Control Center first.".into()],
+                        );
+                        return (blocked_outcome("window_lock", v), false, false);
+                    }
+                };
                 self.emit_event(EngineEvent::SafetyEvent(JsonValue::obj([
                     ("event", JsonValue::from("focus_lock_engaged")),
                     ("focus_lock", locked.to_json()),
@@ -3254,10 +3267,9 @@ impl TalonEngine {
         args: &JsonValue,
         active_window: Option<&WindowInfo>,
     ) -> (ToolCallOutcome, bool, bool) {
-        let _confirmation_token = match opt_str_arg(args, "confirmation_token") {
-            Ok(v) => v,
-            Err(e) => return (err_outcome("clipboard_get", e.to_string()), false, false),
-        };
+        if let Err(e) = opt_str_arg(args, "confirmation_token") {
+            return (err_outcome("clipboard_get", e.to_string()), false, false);
+        }
         if let Some(v) = self.precheck_kill_switch_and_focus(active_window, false) {
             return (blocked_outcome("clipboard_get", v), false, false);
         }
@@ -3267,12 +3279,12 @@ impl TalonEngine {
             Err(e) => return (err_outcome("clipboard_get", e.to_string()), false, false),
         };
 
-        if contains_private_key_material(&clip) {
+        if let Some(kind) = detect_secret_material_kind(&clip) {
             let verdict = SafetyVerdict::block(
                 "CLIPBOARD-SECRET-EXFILTRATION",
-                "blocked reading raw PEM private key material from system clipboard",
+                format!("blocked reading {} from system clipboard", kind),
                 vec![
-                    "Clear private key material from clipboard or handle secrets directly via ssh-agent/keychain.".into(),
+                    "Clear secret/token material from the clipboard or handle credentials outside the agent.".into(),
                 ],
             );
             return (blocked_outcome("clipboard_get", verdict), false, true);
@@ -3303,14 +3315,13 @@ impl TalonEngine {
     ) -> (ToolCallOutcome, bool, bool) {
         let text = match req_str_arg(args, "text") {
             Ok(v) => v,
-            Err(e) => return (err_outcome("clipboard_set", e.to_string()), false, false),
+            Err(e) => return (err_outcome("clipboard_set", e.to_string()), false, true),
         };
         let confirmation_token = match opt_str_arg(args, "confirmation_token") {
             Ok(v) => v,
-            Err(e) => return (err_outcome("clipboard_set", e.to_string()), false, false),
+            Err(e) => return (err_outcome("clipboard_set", e.to_string()), false, true),
         };
 
-        let is_secret = contains_private_key_material(text);
         let mut req = UiActionRequest::new(UiActionKind::TypeText).with_text(text);
         if let Some(win) = active_window {
             req = req.with_window(win.clone());
@@ -3320,7 +3331,8 @@ impl TalonEngine {
             .firewall
             .check_ui_action(&req, actual_cursor, confirmation_token);
         if !verdict.allowed {
-            return (blocked_outcome("clipboard_set", verdict), false, is_secret);
+            // Always redact clipboard text in audit/history logs.
+            return (blocked_outcome("clipboard_set", verdict), false, true);
         }
 
         match self.controller.driver().clipboard_set(text) {
@@ -3338,9 +3350,9 @@ impl TalonEngine {
                     error_message: None,
                 },
                 false,
-                is_secret,
+                true,
             ),
-            Err(e) => (err_outcome("clipboard_set", e.to_string()), false, is_secret),
+            Err(e) => (err_outcome("clipboard_set", e.to_string()), false, true),
         }
     }
 
@@ -3365,9 +3377,8 @@ impl TalonEngine {
             Err(e) => return (err_outcome("app_launch", e.to_string()), false, false),
         };
 
-        // Direct safe URL / app-URI launch (e.g. `https://...`, `whatsapp:`) bypasses cmd.exe
-        // so query strings containing `&` never mis-trigger shell operator splitting, while still
-        // enforcing Kill-Switch, StrictReadOnly, and strict URI scheme allowlisting!
+        // Direct safe URL launch (`http://`, `https://`, `mailto:` with empty args) bypasses shell
+        // tokenization while enforcing Kill-Switch, StrictReadOnly, and strict URI scheme checks.
         let is_direct_safe_uri = cmd_args.is_empty() && is_direct_safe_launch_uri(command);
         let verdict = if is_direct_safe_uri {
             if let Some(v) = self.precheck_kill_switch_and_focus(None, false) {
@@ -3386,24 +3397,15 @@ impl TalonEngine {
                 format!("validated safe direct URI launch '{}'", command),
             )
         } else {
-            // Route the full command + arguments through `ShellGuard` AST analysis + Kill-Switch!
-            let combined = if cmd_args.is_empty() {
-                command.to_string()
-            } else {
-                let quoted_args: Vec<String> = cmd_args
-                    .iter()
-                    .map(|a| {
-                        if a.contains(' ') || a.contains('\t') {
-                            format!("\"{}\"", a.replace('"', "\\\""))
-                        } else {
-                            a.clone()
-                        }
-                    })
-                    .collect();
-                format!("{} {}", command, quoted_args.join(" "))
-            };
-
-            let v = self.firewall.check_shell(&combined, confirmation_token);
+            // Route direct argv (command + args) through ShellGuard::analyze_argv — never
+            // re-serializing into a shell string where `#` or quotes could hide arguments!
+            let actual_cursor = self.controller.driver().get_cursor_position().ok();
+            let v = self.firewall.check_argv_launch(
+                command,
+                &cmd_args,
+                actual_cursor,
+                confirmation_token,
+            );
             if !v.allowed {
                 return (blocked_outcome("app_launch", v), false, false);
             }
@@ -3461,14 +3463,29 @@ impl TalonEngine {
             Err(e) => return (err_outcome("shell_exec", e.to_string()), false, false),
         };
 
-        // Route unconditionally through Kill-Switch -> ShellGuard AST -> ConfirmationGate!
-        let verdict = self.firewall.check_shell(command, confirmation_token);
+        let validated_cwd = match cwd {
+            Some(dir) => match validate_shell_cwd(dir, &self.firewall.workspace_roots()) {
+                Ok(canon) => Some(canon),
+                Err(v) => return (blocked_outcome("shell_exec", v), false, false),
+            },
+            None => None,
+        };
+        let validated_cwd_str = validated_cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
+
+        // Route unconditionally through Kill-Switch (with live cursor) -> ShellGuard AST -> ConfirmationGate!
+        let actual_cursor = self.controller.driver().get_cursor_position().ok();
+        let verdict = self.firewall.check_shell_with_context(
+            command,
+            validated_cwd_str.as_deref(),
+            actual_cursor,
+            confirmation_token,
+        );
         if !verdict.allowed {
             return (blocked_outcome("shell_exec", verdict), false, false);
         }
 
         // Only execute OS process when `verdict.allowed == true`.
-        match run_shell_subprocess(command, cwd, timeout_ms) {
+        match run_shell_subprocess(command, validated_cwd.as_deref(), timeout_ms) {
             Ok(out) => (
                 ToolCallOutcome {
                     ok: !out.timed_out,
@@ -3596,7 +3613,7 @@ impl TalonEngine {
                 SafetyVerdict::block(
                     "KILL-SWITCH-VOICE-STOP",
                     format!("vocal emergency stop command '{}' tripped kill-switch", text.trim()),
-                    vec!["Reset kill-switch explicitly before resuming automation.".into()],
+                    vec!["Reset kill-switch via the authenticated Control Center before resuming.".into()],
                 )
             } else {
                 SafetyVerdict::allow("VOICE-COMMAND", "bilingual voice command processed")
@@ -3627,7 +3644,8 @@ impl TalonEngine {
     }
 
     fn exec_safety_status(&self) -> (ToolCallOutcome, bool, bool) {
-        let mut status = self.firewall.status_json();
+        // Redacted status: raw HMAC confirmation tokens are never exposed to untrusted MCP tools.
+        let mut status = self.firewall.status_json_redacted();
         let mode = self.firewall.policy_mode();
         status.insert("policy_mode", JsonValue::from(policy_mode_pascal(mode)));
         status.insert("policy_mode_id", JsonValue::from(mode.as_str()));
@@ -3644,45 +3662,6 @@ impl TalonEngine {
             false,
             false,
         )
-    }
-
-    fn exec_safety_confirm(&self, args: &JsonValue) -> (ToolCallOutcome, bool, bool) {
-        let token = match req_str_arg(args, "token") {
-            Ok(v) => v,
-            Err(e) => return (err_outcome("safety_confirm", e.to_string()), false, false),
-        };
-        let approve = match opt_bool_arg(args, "approve") {
-            Ok(v) => v.unwrap_or(true),
-            Err(e) => return (err_outcome("safety_confirm", e.to_string()), false, false),
-        };
-
-        match self.resolve_confirmation(token, approve) {
-            Ok(res) => (
-                ToolCallOutcome {
-                    ok: true,
-                    tool: "safety_confirm".to_string(),
-                    latency_us: 0,
-                    result: res,
-                    safety: Some(SafetyVerdict::allow(
-                        if approve {
-                            "CONFIRM-APPROVED"
-                        } else {
-                            "CONFIRM-REJECTED"
-                        },
-                        if approve {
-                            "confirmation token approved"
-                        } else {
-                            "confirmation token rejected"
-                        },
-                    )),
-                    images: Vec::new(),
-                    error_message: None,
-                },
-                false,
-                false,
-            ),
-            Err(e) => (err_outcome("safety_confirm", e.to_string()), false, false),
-        }
     }
 
     fn exec_kill_switch(&self, args: &JsonValue) -> (ToolCallOutcome, bool, bool) {
@@ -3722,20 +3701,14 @@ impl TalonEngine {
                 )
             }
             "reset" | "clear" | "resume" => {
-                let res = self.trip_or_reset_kill_switch(false, None);
-                (
-                    ToolCallOutcome {
-                        ok: true,
-                        tool: "kill_switch".to_string(),
-                        latency_us: 0,
-                        result: res,
-                        safety: Some(SafetyVerdict::allow("KILL-SWITCH-RESET", "kill-switch reset by operator")),
-                        images: Vec::new(),
-                        error_message: None,
-                    },
-                    false,
-                    false,
-                )
+                let v = SafetyVerdict::block(
+                    "KILL-SWITCH-OPERATOR-ONLY",
+                    "kill-switch reset is strictly operator-only and cannot be invoked over MCP",
+                    vec![
+                        "A tripped kill-switch must be reset out-of-band by the human operator via the authenticated Control Center.".into(),
+                    ],
+                );
+                (blocked_outcome("kill_switch", v), false, false)
             }
             "status" => {
                 let tripped = self.firewall.is_kill_switch_tripped();
@@ -3767,7 +3740,7 @@ impl TalonEngine {
             other => (
                 err_outcome(
                     "kill_switch",
-                    format!("unknown kill_switch action '{}' (expected trip, reset, or status)", other),
+                    format!("unknown kill_switch action '{}' (expected trip or status)", other),
                 ),
                 false,
                 false,
@@ -3962,7 +3935,7 @@ impl TalonEngine {
             SafetyVerdict::allow(
                 "ACTION-SEQUENCE",
                 format!(
-                    "executed {}/{} sequence steps under Senior Safety Firewall",
+                    "executed {}/{} sequence steps under Safety Firewall",
                     completed,
                     parsed_steps.len()
                 ),
@@ -4008,49 +3981,36 @@ impl TalonEngine {
     }
 
     /// Fast pure-accessibility UI element lookup (no screenshot capture or vision detection),
-    /// prioritizing exact bilingual matches over substring matches so e.g. `"Red"` never
+    /// returning the matched [`UiNode`] together with spatially nearby sibling labels so
+    /// `click_element` and `wait_for_element` provide full dialog context to `UiGuard`.
+    /// Prioritizes exact bilingual matches over substring matches so e.g. `"Red"` never
     /// mistakenly resolves to `"Redo"`.
-    fn find_ui_node_by_query(&self, query: &str) -> Result<Option<UiNode>, TalonError> {
-        let roots = self.controller.driver().ui_tree(None)?;
+    fn find_ui_node_by_query(
+        &self,
+        query: &str,
+    ) -> Result<Option<(UiNode, Vec<String>)>, TalonError> {
+        let raw_roots = self.controller.driver().ui_tree(None)?;
+        let roots: Vec<UiNode> = raw_roots.iter().map(UiNode::redacted_clone).collect();
         let norm_q = normalize_bilingual_text(query);
         let lower_q = query.trim().to_ascii_lowercase();
         if norm_q.is_empty() && lower_q.is_empty() {
             return Ok(None);
         }
 
-        let mut exact_match: Option<UiNode> = None;
-        let mut partial_match: Option<UiNode> = None;
+        let mut exact_match: Option<(UiNode, Vec<String>)> = None;
+        let mut partial_match: Option<(UiNode, Vec<String>)> = None;
 
-        for root in &roots {
-            for node in root.flatten() {
-                if matches!(node.role, UiRole::Window | UiRole::Panel | UiRole::Dialog) {
-                    continue;
-                }
-                let nn = normalize_bilingual_text(&node.name);
-                let idn = node.node_id.to_ascii_lowercase();
-                if (!norm_q.is_empty() && nn == norm_q) || idn == lower_q {
-                    exact_match = Some(node.clone());
-                    break;
-                }
-                if partial_match.is_none()
-                    && ((!norm_q.is_empty() && nn.contains(&norm_q))
-                        || (!lower_q.is_empty() && idn.contains(&lower_q)))
-                {
-                    partial_match = Some(node.clone());
-                }
-            }
-            if exact_match.is_some() {
-                break;
-            }
-        }
+        find_query_in_siblings(&roots, &norm_q, &lower_q, &mut exact_match, &mut partial_match);
 
         Ok(exact_match.or(partial_match))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn click_resolved_ui_node(
         &self,
         tool_name: &str,
         node: &UiNode,
+        siblings: Vec<String>,
         button: MouseButton,
         double_click: bool,
         instant: bool,
@@ -4065,7 +4025,9 @@ impl TalonEngine {
             UiActionKind::Click
         };
 
-        let mut req = UiActionRequest::new(action_kind).with_target(node.clone());
+        let mut req = UiActionRequest::new(action_kind)
+            .with_target(node.clone())
+            .with_sibling_labels(siblings);
         if let Some(ref win) = active_window {
             req = req.with_window(win.clone());
         }
@@ -4164,8 +4126,8 @@ impl TalonEngine {
             Err(e) => return (err_outcome("click_element", e.to_string()), false, false),
         };
 
-        let matched = match self.find_ui_node_by_query(query) {
-            Ok(Some(n)) => n,
+        let (matched, siblings) = match self.find_ui_node_by_query(query) {
+            Ok(Some(pair)) => pair,
             Ok(None) => {
                 return (
                     err_outcome(
@@ -4182,6 +4144,7 @@ impl TalonEngine {
         self.click_resolved_ui_node(
             "click_element",
             &matched,
+            siblings,
             button,
             double_click,
             instant,
@@ -4241,7 +4204,7 @@ impl TalonEngine {
         let deadline = Duration::from_millis(timeout_ms);
         let mut polls = 0u64;
 
-        let found_node = loop {
+        let found_pair = loop {
             if self.firewall.is_kill_switch_tripped() {
                 let v = SafetyVerdict::block(
                     "KILL-SWITCH-TRIPPED",
@@ -4252,7 +4215,7 @@ impl TalonEngine {
             }
             polls += 1;
             match self.find_ui_node_by_query(query) {
-                Ok(Some(node)) => break Some(node),
+                Ok(Some(pair)) => break Some(pair),
                 Ok(None) => {}
                 Err(e) => return (err_outcome("wait_for_element", e.to_string()), false, false),
             }
@@ -4264,7 +4227,7 @@ impl TalonEngine {
         };
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        let Some(node) = found_node else {
+        let Some((node, siblings)) = found_pair else {
             return (
                 ToolCallOutcome {
                     ok: false,
@@ -4296,6 +4259,7 @@ impl TalonEngine {
             let (mut out, mutated, redact) = self.click_resolved_ui_node(
                 "wait_for_element",
                 &node,
+                siblings,
                 button,
                 double_click,
                 instant,
@@ -4357,7 +4321,7 @@ impl TalonEngine {
                     ev.reason,
                     vec![
                         "Automation halted due to human takeover or emergency kill-switch.".into(),
-                        "Reset kill-switch explicitly before resuming.".into(),
+                        "Reset kill-switch via the authenticated Control Center before resuming.".into(),
                     ],
                 ));
             }
@@ -4370,7 +4334,7 @@ impl TalonEngine {
             return Some(SafetyVerdict::block(
                 "KILL-SWITCH-TRIPPED",
                 reason,
-                vec!["Reset kill-switch explicitly before resuming.".into()],
+                vec!["Reset kill-switch via the authenticated Control Center before resuming.".into()],
             ));
         }
 
@@ -4388,6 +4352,7 @@ impl TalonEngine {
 
     fn make_motion_guard(&self) -> impl FnMut(MotionStep) -> Result<(), TalonError> {
         let fw = Arc::clone(&self.firewall);
+        let drv = Arc::clone(self.controller.driver());
         move |step: MotionStep| -> Result<(), TalonError> {
             let now_ms = now_unix_ms();
             if step.index == 0 {
@@ -4398,6 +4363,17 @@ impl TalonEngine {
                     rule_id: "KILL-SWITCH-TRIPPED".to_string(),
                     reason: ev.reason,
                 });
+            }
+            // Also verify Focus-Lock mid-flight so a popup stealing focus during a smooth
+            // trajectory aborts before the click lands!
+            if fw.locked_window().is_some() {
+                let active = drv.active_window().ok().flatten();
+                if let Err(err) = fw.verify_focus(active.as_ref()) {
+                    return Err(TalonError::SafetyBlocked {
+                        rule_id: "FOCUS-LOCK-MISMATCH".to_string(),
+                        reason: err.reason,
+                    });
+                }
             }
             fw.record_agent_cursor(step.next, now_ms);
             Ok(())
@@ -4481,22 +4457,20 @@ impl TalonEngine {
         detail: JsonValue,
         latency_us: u64,
     ) -> Option<AuditEntry> {
-        let entry = {
-            let mut ledger = self.audit_ledger.lock().unwrap_or_else(|e| e.into_inner());
-            ledger
-                .append(AuditRecordInput {
-                    tool: tool.to_string(),
-                    window_id: window.map(|w| w.id),
-                    window_title: window.map(|w| w.title.clone()),
-                    risk,
-                    outcome: outcome.to_string(),
-                    screen_hash,
-                    detail,
-                    latency_us,
-                    timestamp_ms: None,
-                })
-                .ok()
-        };
+        let entry = self
+            .firewall
+            .append_audit(AuditRecordInput {
+                tool: tool.to_string(),
+                window_id: window.map(|w| w.id),
+                window_title: window.map(|w| w.title.clone()),
+                risk,
+                outcome: outcome.to_string(),
+                screen_hash,
+                detail,
+                latency_us,
+                timestamp_ms: None,
+            })
+            .ok();
         if let Some(ref e) = entry {
             self.emit_event(EngineEvent::AuditEntry(e.to_json()));
         }
@@ -4507,38 +4481,6 @@ impl TalonEngine {
 // ---------------------------------------------------------------------------
 // Module-Private Helpers
 // ---------------------------------------------------------------------------
-
-fn try_open_native_driver() -> Option<Arc<dyn DesktopDriver>> {
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var("DISPLAY")
-            .ok()
-            .filter(|d| !d.trim().is_empty())
-            .is_some()
-        {
-            if let Ok(drv) = talon_os::LinuxX11Driver::open(None) {
-                return Some(Arc::new(drv));
-            }
-        }
-        None
-    }
-    #[cfg(target_os = "windows")]
-    {
-        talon_os::WindowsWin32Driver::new()
-            .ok()
-            .map(|d| Arc::new(d) as Arc<dyn DesktopDriver>)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        talon_os::MacOsAxDriver::new()
-            .ok()
-            .map(|d| Arc::new(d) as Arc<dyn DesktopDriver>)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    {
-        None
-    }
-}
 
 fn err_outcome(tool: &str, message: String) -> ToolCallOutcome {
     ToolCallOutcome {
@@ -4635,8 +4577,71 @@ fn parse_opt_rect(args: &JsonValue, field: &str) -> Result<Option<Rect>, TalonEr
     }
 }
 
-fn contains_private_key_material(text: &str) -> bool {
-    text.contains("-----BEGIN") && text.contains("PRIVATE KEY-----")
+/// Detects high-confidence secret material (PEM private keys, AWS access keys, GitHub PATs,
+/// OpenAI/Stripe-style API keys, and JWTs) in clipboard/typed text.
+fn detect_secret_material_kind(text: &str) -> Option<&'static str> {
+    if text.contains("-----BEGIN") && text.contains("PRIVATE KEY-----") {
+        return Some("raw PEM private key material");
+    }
+    if text.contains("ghp_")
+        || text.contains("gho_")
+        || text.contains("github_pat_")
+        || text.contains("glpat-")
+    {
+        return Some("Git personal access token");
+    }
+    // AWS access key IDs (`AKIA` / `ASIA` + 16 uppercase alphanumeric chars)
+    for prefix in ["AKIA", "ASIA"] {
+        let mut search = text;
+        while let Some(idx) = search.find(prefix) {
+            let rest = &search[idx + 4..];
+            if rest.len() >= 16
+                && rest
+                    .bytes()
+                    .take(16)
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return Some("AWS access key credential");
+            }
+            search = rest;
+        }
+    }
+    // OpenAI / Anthropic / Stripe secret keys (`sk-` followed by >= 20 token chars)
+    let mut search = text;
+    while let Some(idx) = search.find("sk-") {
+        let rest = &search[idx + 3..];
+        let run = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            .count();
+        if run >= 20 {
+            return Some("API secret key (`sk-...`)");
+        }
+        search = rest;
+    }
+    // Compact JWT (`eyJ<header>.eyJ<payload>.<sig>`)
+    let mut jwt_search = text;
+    while let Some(idx) = jwt_search.find("eyJ") {
+        let rest = &jwt_search[idx..];
+        let token = rest
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+            .next()
+            .unwrap_or("");
+        let mut parts = token.split('.');
+        if let (Some(h), Some(p), Some(s), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            if h.len() >= 12 && p.starts_with("eyJ") && p.len() >= 12 && s.len() >= 16 {
+                return Some("JSON Web Token (JWT) bearer credential");
+            }
+        }
+        jwt_search = &rest[3..];
+    }
+    None
+}
+
+fn contains_sensitive_secret_material(text: &str) -> bool {
+    detect_secret_material_kind(text).is_some()
 }
 
 fn redact_sensitive_args(args: &JsonValue) -> JsonValue {
@@ -4649,26 +4654,131 @@ fn redact_sensitive_args(args: &JsonValue) -> JsonValue {
     cloned
 }
 
-/// Finds a [`UiNode`] by `som_id` together with sibling labels under its direct parent.
-/// Returns `true` when `s` is a direct safe URL/app-URI (`https://...`, `whatsapp:`, etc.)
-/// free of control characters or shell metacharacters outside standard URLs.
+/// Returns `true` only when `s` is a strictly allowlisted direct web/email URI (`http://`,
+/// `https://`, `mailto:`) free of control characters, NUL bytes, or whitespace.
 fn is_direct_safe_launch_uri(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    let allowed = [
-        "http://",
-        "https://",
-        "mailto:",
-        "whatsapp:",
-        "ms-settings:",
-        "steam:",
-        "spotify:",
-        "vscode:",
-        "discord:",
-        "tg:",
-    ]
-    .iter()
-    .any(|p| lower.starts_with(p));
-    allowed && !s.chars().any(|c| c.is_control() || c == '\n' || c == '\r')
+    let allowed = ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|p| lower.starts_with(p));
+    allowed
+        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !s.contains('\0')
+}
+
+/// Validates and canonicalizes a `shell_exec` `cwd` argument, rejecting NUL bytes,
+/// sensitive system directories, and paths outside configured `workspace_roots`.
+fn validate_shell_cwd(raw_cwd: &str, workspace_roots: &[String]) -> Result<PathBuf, SafetyVerdict> {
+    if raw_cwd.is_empty() || raw_cwd.contains('\0') {
+        return Err(SafetyVerdict::block(
+            "SHELL-CWD-INVALID",
+            "working directory contains invalid or NUL characters",
+            vec!["Provide a valid existing directory path.".into()],
+        ));
+    }
+    let canon = std::fs::canonicalize(raw_cwd).map_err(|e| {
+        SafetyVerdict::block(
+            "SHELL-CWD-INVALID",
+            format!("working directory '{}' cannot be resolved: {}", raw_cwd, e),
+            vec!["Ensure 'cwd' points to an existing readable directory.".into()],
+        )
+    })?;
+    if !canon.is_dir() {
+        return Err(SafetyVerdict::block(
+            "SHELL-CWD-INVALID",
+            format!("working directory '{}' is not a directory", raw_cwd),
+            Vec::new(),
+        ));
+    }
+
+    let raw_norm = canon
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    // On Windows, `std::fs::canonicalize` returns an extended-length prefix (`\\?\C:\...`).
+    let norm = raw_norm.strip_prefix("//?/").unwrap_or(&raw_norm);
+    let restricted = [
+        "/etc",
+        "/root",
+        "/proc",
+        "/sys",
+        "/boot",
+        "c:/windows",
+        "c:/windows/system32",
+        "c:/windows/syswow64",
+    ];
+    if restricted
+        .iter()
+        .any(|r| norm == *r || norm.starts_with(&format!("{}/", r)))
+    {
+        return Err(SafetyVerdict::block(
+            "SHELL-CWD-RESTRICTED",
+            format!(
+                "refusing to run shell commands with restricted system directory '{}' as cwd",
+                canon.display()
+            ),
+            vec!["Use a workspace or user directory as 'cwd'.".into()],
+        ));
+    }
+
+    if !workspace_roots.is_empty() {
+        let inside = workspace_roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|r| canon.starts_with(&r))
+                .unwrap_or(false)
+        });
+        if !inside {
+            return Err(SafetyVerdict::block(
+                "SHELL-CWD-OUTSIDE-WORKSPACE",
+                format!(
+                    "working directory '{}' is outside all configured workspace_roots",
+                    canon.display()
+                ),
+                vec!["Choose a cwd inside an allowed workspace root.".into()],
+            ));
+        }
+    }
+
+    Ok(canon)
+}
+
+fn find_query_in_siblings(
+    siblings: &[UiNode],
+    norm_q: &str,
+    lower_q: &str,
+    exact_match: &mut Option<(UiNode, Vec<String>)>,
+    partial_match: &mut Option<(UiNode, Vec<String>)>,
+) {
+    for node in siblings {
+        if exact_match.is_some() {
+            return;
+        }
+        if !matches!(node.role, UiRole::Window | UiRole::Panel | UiRole::Dialog) {
+            let nn = normalize_bilingual_text(&node.name);
+            let idn = node.node_id.to_ascii_lowercase();
+            if (!norm_q.is_empty() && nn == norm_q) || idn == lower_q {
+                let sibs = collect_nearby_siblings(siblings, node);
+                *exact_match = Some((node.clone(), sibs));
+                return;
+            }
+            if partial_match.is_none()
+                && ((!norm_q.is_empty() && nn.contains(norm_q))
+                    || (!lower_q.is_empty() && idn.contains(lower_q)))
+            {
+                let sibs = collect_nearby_siblings(siblings, node);
+                *partial_match = Some((node.clone(), sibs));
+            }
+        }
+        if !node.children.is_empty() {
+            find_query_in_siblings(
+                &node.children,
+                norm_q,
+                lower_q,
+                exact_match,
+                partial_match,
+            );
+        }
+    }
 }
 
 /// Filters sibling nodes by real spatial proximity to `target.bounds` (edge-to-edge gap
@@ -4715,6 +4825,7 @@ fn collect_nearby_siblings(siblings: &[UiNode], target: &UiNode) -> Vec<String> 
         .collect()
 }
 
+/// Finds a [`UiNode`] by `som_id` together with nearby sibling labels under its direct parent.
 fn find_node_and_siblings_by_som_id(
     roots: &[UiNode],
     som_id: u32,
@@ -4814,33 +4925,45 @@ struct ShellOutput {
     elapsed_ms: u64,
 }
 
+#[cfg(unix)]
+unsafe extern "C" {
+    fn setpgid(pid: i32, pgid: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 fn run_shell_subprocess(
     command: &str,
-    cwd: Option<&str>,
+    cwd: Option<&Path>,
     timeout_ms: u64,
 ) -> Result<ShellOutput, TalonError> {
     let started = Instant::now();
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = Command::new("cmd");
-        // Use `/D` (skip AutoRun) and `/S /C` with `raw_arg` so Rust does not CRT-escape inner
-        // double quotes as `\"` (which cmd.exe rejects). A nested `cmd.exe /D /S /C` after
-        // `chcp 65001` ensures cmd.exe itself starts with UTF-8 active so internal commands
-        // (`echo`, `dir`, `mkdir`) AND child processes emit valid UTF-8 for Arabic text even
-        // when spawned detached with no console (e.g. MCP stdio host).
+        if command.contains('\r') || command.contains('\n') || command.contains('\0') {
+            return Err(TalonError::InvalidArgument(
+                "Windows cmd.exe commands cannot contain CR/LF/NUL control characters".into(),
+            ));
+        }
+        // Invoke a single `cmd.exe /D /S /C "<command>"` without nested double cmd.exe interpolation.
+        let mut c = Command::new("cmd.exe");
         c.arg("/D")
             .arg("/S")
             .arg("/C")
-            .raw_arg(format!(
-                "\"chcp 65001>nul 2>nul & cmd.exe /D /S /C \"{}\"\"",
-                command
-            ));
+            .raw_arg(format!("\"{}\"", command));
         c
     };
     #[cfg(not(target_os = "windows"))]
     let mut cmd = {
         let mut c = Command::new("sh");
         c.args(["-c", command]);
+        #[cfg(unix)]
+        unsafe {
+            // Place the shell in its own process group so timeout kills the entire subtree.
+            c.pre_exec(|| {
+                let _ = setpgid(0, 0);
+                Ok(())
+            });
+        }
         c
     };
 
@@ -4874,15 +4997,13 @@ fn run_shell_subprocess(
             Ok(None) => {
                 if started.elapsed() >= timeout {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child_tree(&mut child);
                     break;
                 }
                 thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child_tree(&mut child);
                 return Err(TalonError::Io(format!("error waiting for shell child: {}", e)));
             }
         }
@@ -4898,6 +5019,21 @@ fn run_shell_subprocess(
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+fn terminate_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            unsafe {
+                // SIGKILL = 9 on Linux/macOS/BSD
+                let _ = kill(-pid, 9);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn read_bounded_stream<R: Read>(stream: Option<R>, max_bytes: usize) -> Vec<u8> {

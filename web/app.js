@@ -1,18 +1,19 @@
 // ============================================================================
-// TALON Mission Control Studio — Zero-Dependency ES Module Controller
+// TALON Control Center — Zero-Dependency ES Module Controller
 // Pure Vanilla JS (offline-capable, XSS-safe DOM builders, bilingual AR/EN)
 // ============================================================================
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+const AUTH_STORAGE_KEY = "talon_session_token";
 
 // ----------------------------------------------------------------------------
 // 1. BILINGUAL I18N DICTIONARY (English + Arabic RTL/LTR)
 // ----------------------------------------------------------------------------
 const I18N = {
   en: {
-    page_title: "TALON | Mission Control Studio",
-    skip_to_main: "Skip to mission cockpit",
-    brand_subtitle: "MISSION CONTROL STUDIO",
+    page_title: "TALON | Control Center",
+    skip_to_main: "Skip to control cockpit",
+    brand_subtitle: "CONTROL CENTER",
     ws_live: "LIVE",
     ws_connecting: "CONNECTING",
     ws_offline: "OFFLINE",
@@ -29,11 +30,13 @@ const I18N = {
     policy_mode_label: "Safety Policy Mode",
     mode_senior: "SeniorGuard",
     mode_readonly: "StrictReadOnly",
-    mode_permissive: "PermissiveAuditOnly",
     kill_switch: "KILL SWITCH",
     kill_switch_reset_btn: "RESET KILL-SWITCH",
     kill_banner_title: "EMERGENCY KILL-SWITCH TRIPPED — ALL DESKTOP AUTOMATION HALTED",
     kill_banner_reset: "Reset Kill-Switch",
+    auth_banner_title: "SESSION AUTHENTICATION REQUIRED",
+    auth_banner_desc: "Open the tokenized URL printed by `talon serve` or enter the session bearer token.",
+    auth_banner_btn: "Enter Token",
     viewport_title: "Live Desktop & Set-of-Mark Grounding",
     btn_refresh: "Refresh",
     btn_som: "SoM Overlay",
@@ -52,14 +55,14 @@ const I18N = {
     quick_type_label: "Type text into desktop (Arabic or English)",
     quick_type_placeholder: "Type Arabic or English text into desktop (e.g. مرحبا TALON / cargo test)...",
     btn_type_send: "Type Text",
-    feedback_ready: "Ready — Every click and keystroke is guarded by Senior Safety Firewall.",
-    inspector_heading: "Mission Control Inspector Panels",
+    feedback_ready: "Ready — Every click and keystroke is guarded by the Safety Firewall.",
+    inspector_heading: "Control Center Inspector Panels",
     tab_safety: "Safety",
     tab_tree: "UI Tree",
     tab_voice: "Voice",
     tab_mcp: "MCP",
     tab_audit: "Audit",
-    safety_metrics_title: "Senior Safety Firewall Telemetry",
+    safety_metrics_title: "Safety Firewall Telemetry",
     metric_allowed: "Allowed",
     metric_blocked: "Blocked",
     metric_pending: "Pending",
@@ -108,7 +111,7 @@ const I18N = {
     mcp_config_title: "Antigravity mcp_config.json",
     btn_copy: "Copy",
     btn_copied: "Copied ✓",
-    mcp_playground_title: "MCP Tool Playground (22 Tools)",
+    mcp_playground_title: "MCP Tool Playground (25 Tools)",
     playground_tool_label: "Select MCP tool",
     playground_args_label: "JSON tool arguments",
     btn_execute: "Execute",
@@ -134,9 +137,9 @@ const I18N = {
     speech_available: "Web Speech API ready"
   },
   ar: {
-    page_title: "TALON | مركز قيادة والتحكم بالأتمتة الآمنة",
-    skip_to_main: "الانتقال إلى قمرة القيادة",
-    brand_subtitle: "مركز القيادة والتحكم",
+    page_title: "TALON | مركز التحكم بالأتمتة الآمنة",
+    skip_to_main: "الانتقال إلى لوحة التحكم",
+    brand_subtitle: "مركز التحكم",
     ws_live: "متصل مباشر",
     ws_connecting: "جارٍ الاتصال",
     ws_offline: "غير متصل",
@@ -151,13 +154,15 @@ const I18N = {
     focus_unlocked: "غير مقفل",
     focus_locked_prefix: "مقفل:",
     policy_mode_label: "وضع سياسة الأمان",
-    mode_senior: "حماية متقدمة (SeniorGuard)",
+    mode_senior: "حماية صارمة (SeniorGuard)",
     mode_readonly: "قراءة فقط (StrictReadOnly)",
-    mode_permissive: "تدقيق فقط (AuditOnly)",
     kill_switch: "إيقاف طارئ",
     kill_switch_reset_btn: "إعادة تفعيل النظام",
     kill_banner_title: "تم تفعيل مفتاح الإيقاف الطارئ — جميع عمليات الأتمتة متوقفة فوراً",
     kill_banner_reset: "إعادة تعيين الإيقاف",
+    auth_banner_title: "مطلوب مصادقة الجلسة",
+    auth_banner_desc: "افتح الرابط الذي يطبعه أمر `talon serve` أو أدخل رمز الجلسة (Bearer token).",
+    auth_banner_btn: "إدخال الرمز",
     viewport_title: "سطح المكتب المباشر وتحديد العناصر (Set-of-Mark)",
     btn_refresh: "تحديث",
     btn_som: "طبقة SoM",
@@ -176,14 +181,14 @@ const I18N = {
     quick_type_label: "كتابة نص في سطح المكتب (عربي أو إنجليزي)",
     quick_type_placeholder: "اكتب نصاً بالعربية أو الإنجليزية (مثال: مرحبا TALON / cargo test)...",
     btn_type_send: "إرسال النص",
-    feedback_ready: "جاهز — كل نقرة وضغطة مفتاح تخضع لجدار الحماية المتقدم.",
+    feedback_ready: "جاهز — كل نقرة وضغطة مفتاح تخضع لجدار الحماية.",
     inspector_heading: "لوحات الفحص والتحكم",
     tab_safety: "الأمان",
     tab_tree: "شجرة الواجهة",
     tab_voice: "الأوامر الصوتية",
     tab_mcp: "MCP",
     tab_audit: "سجل التدقيق",
-    safety_metrics_title: "قياسات جدار الحماية المتقدم",
+    safety_metrics_title: "قياسات جدار الحماية",
     metric_allowed: "مسموح",
     metric_blocked: "محظور",
     metric_pending: "بانتظار الموافقة",
@@ -232,7 +237,7 @@ const I18N = {
     mcp_config_title: "إعداد Antigravity (mcp_config.json)",
     btn_copy: "نسخ",
     btn_copied: "تم النسخ ✓",
-    mcp_playground_title: "ساحة تجربة أدوات MCP (22 أداة)",
+    mcp_playground_title: "ساحة تجربة أدوات MCP (25 أداة)",
     playground_tool_label: "اختر أداة MCP",
     playground_args_label: "وسائط الأداة بصيغة JSON",
     btn_execute: "تشغيل",
@@ -259,13 +264,13 @@ const I18N = {
   }
 };
 
-// Curated 22-Tool MCP Playground Templates
+// All 25 MCP tool schemas matching crates/talon-mcp/src/tools.rs
 const MCP_TOOL_TEMPLATES = {
-  desktop_inspect: { include_som: true },
-  screen_capture: { annotated: true },
+  desktop_inspect: { include_som_png: true, include_vision_boxes: true },
+  screen_capture: { som_overlay: true },
   wait_screen_stable: { timeout_ms: 3000, stable_ms: 400 },
-  find_template: { label: "Save" },
-  mouse_move: { x: 640, y: 360, human: true },
+  find_template: { query: "Save" },
+  mouse_move: { x: 640, y: 360, instant: false },
   mouse_click: { som_id: 2, button: "left", double_click: false },
   mouse_drag: { x1: 300, y1: 300, x2: 520, y2: 360 },
   mouse_scroll: { direction: "down", clicks: 3 },
@@ -273,16 +278,19 @@ const MCP_TOOL_TEMPLATES = {
   keyboard_hotkey: { keys: ["ctrl", "s"] },
   window_list: {},
   window_focus: { title: "Finance" },
-  window_lock: { lock: true },
+  window_close: { title: "Window" },
+  window_lock: { action: "lock" },
   clipboard_get: {},
   clipboard_set: { text: "TALON clipboard verification" },
   app_launch: { command: "browser", args: [] },
   shell_exec: { command: "echo hello from TALON" },
   voice_command: { text: "افتح المتصفح ثم اكتب rust", execute: true },
   safety_status: {},
-  safety_confirm: { token: "talon_cfm_...", approve: true },
-  kill_switch: { action: "reset", reason: "operator_ready" },
-  audit_verify: { limit: 20 }
+  kill_switch: { action: "status" },
+  audit_verify: { limit: 20 },
+  action_sequence: { steps: [{ tool: "desktop_inspect", args: { include_som_png: false } }] },
+  click_element: { query: "Run Tests" },
+  wait_for_element: { query: "Run Tests", timeout_ms: 3000, click_when_found: false }
 };
 
 // ----------------------------------------------------------------------------
@@ -291,11 +299,13 @@ const MCP_TOOL_TEMPLATES = {
 const state = {
   lang: "en",
   activeTab: "safety",
+  authToken: "",
   ws: null,
   wsRetries: 0,
   wsTimer: null,
   autoPoll: false,
   autoPollTimer: null,
+  autoPollInFlight: false,
   somVisible: true,
   screen: { width: 1280, height: 720 },
   cursor: { x: 0, y: 0 },
@@ -324,9 +334,8 @@ const state = {
   audioCtx: null,
   analyser: null,
   micStream: null,
+  vadRafId: null,
   vadEnergy: 0,
-  vadPulseUntil: 0,
-  vadPhase: 0,
   prefersReducedMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches
 };
 
@@ -476,12 +485,87 @@ async function copyText(text) {
 }
 
 // ----------------------------------------------------------------------------
-// 4. API CLIENT (SAME-ORIGIN, RESILIENT ERROR HANDLING)
+// 4. API CLIENT & SESSION BEARER AUTH (SAME-ORIGIN, RESILIENT ERROR HANDLING)
 // ----------------------------------------------------------------------------
+function isValidTokenFormat(tok) {
+  return typeof tok === "string" && /^[0-9a-fA-F]{32,128}$/.test(tok.trim());
+}
+
+function renderAuthBanner(show) {
+  const banner = $("auth-banner");
+  if (banner) banner.hidden = !show;
+}
+
+function setAuthToken(tok) {
+  const clean = typeof tok === "string" ? tok.trim() : "";
+  state.authToken = clean;
+  try {
+    if (clean) sessionStorage.setItem(AUTH_STORAGE_KEY, clean);
+    else sessionStorage.removeItem(AUTH_STORAGE_KEY);
+  } catch {
+    // Ignore restricted sessionStorage
+  }
+  renderAuthBanner(!clean);
+}
+
+function bootstrapAuthToken() {
+  // 1. Check URL fragment (#token=<hex>) printed by `talon serve` and immediately strip it
+  const hash = location.hash || "";
+  const match = hash.match(/(?:^#|&)token=([^&]+)/);
+  if (match && match[1]) {
+    const candidate = decodeURIComponent(match[1]).trim();
+    try {
+      history.replaceState(null, "", `${location.pathname}${location.search}`);
+    } catch {
+      location.hash = "";
+    }
+    if (isValidTokenFormat(candidate)) {
+      setAuthToken(candidate);
+      return true;
+    }
+  }
+  // 2. Fallback to sessionStorage
+  try {
+    const saved = sessionStorage.getItem(AUTH_STORAGE_KEY) || "";
+    if (isValidTokenFormat(saved)) {
+      state.authToken = saved;
+      renderAuthBanner(false);
+      return true;
+    }
+  } catch {
+    // Ignore restricted sessionStorage
+  }
+  renderAuthBanner(true);
+  return false;
+}
+
+function promptForAuthToken() {
+  const entered = window.prompt("Enter the TALON Control Center session token printed by `talon serve`:", "");
+  if (!entered) return false;
+  const clean = entered.trim();
+  if (!isValidTokenFormat(clean)) {
+    showToast("Invalid session token format (expected 64-character hex).", "err");
+    return false;
+  }
+  setAuthToken(clean);
+  if (state.ws) {
+    try { state.ws.close(); } catch { /* ignore */ }
+    state.ws = null;
+  }
+  state.wsRetries = 0;
+  bootstrapAll();
+  connectWebSocket();
+  return true;
+}
+
 async function apiFetch(path, options = {}) {
+  const headers = { Accept: "application/json" };
+  if (state.authToken) {
+    headers.Authorization = `Bearer ${state.authToken}`;
+  }
   const init = {
     method: options.method || "GET",
-    headers: { Accept: "application/json" }
+    headers
   };
   if (options.body !== undefined) {
     init.headers["Content-Type"] = "application/json";
@@ -496,6 +580,11 @@ async function apiFetch(path, options = {}) {
     } catch {
       data = { raw: text };
     }
+  }
+  if (resp.status === 401) {
+    renderAuthBanner(true);
+  } else if (resp.ok) {
+    renderAuthBanner(false);
   }
   if (!resp.ok) {
     const errMsg = (data && (data.error || data.reason || data.message)) || `HTTP ${resp.status}`;
@@ -876,12 +965,17 @@ function applyInspectSnapshot(snap) {
   const img = $("desktop-img");
   const placeholder = $("stage-placeholder");
   const b64 = snap.image_png_base64 ?? snap.som_png_b64 ?? "";
-  if (img && b64) {
-    img.width = state.screen.width;
-    img.height = state.screen.height;
-    img.src = b64.startsWith("data:") ? b64 : `data:image/png;base64,${b64}`;
-    img.hidden = false;
-    if (placeholder) placeholder.hidden = true;
+  if (img && typeof b64 === "string" && b64.length > 0) {
+    const cleanB64 = b64.startsWith("data:image/png;base64,")
+      ? b64.slice("data:image/png;base64,".length)
+      : b64;
+    if (/^[A-Za-z0-9+/=\r\n]+$/.test(cleanB64)) {
+      img.width = state.screen.width;
+      img.height = state.screen.height;
+      img.src = `data:image/png;base64,${cleanB64.replace(/\s+/g, "")}`;
+      img.hidden = false;
+      if (placeholder) placeholder.hidden = true;
+    }
   }
 
   if (snap.cursor && typeof snap.cursor.x === "number") {
@@ -1108,10 +1202,14 @@ function setHighlightedSom(somId, source) {
 
   if (somId == null) return;
 
-  const svgNode = document.querySelector(`.som-box-group[data-som-id="${somId}"]`);
+  const safeId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(String(somId))
+    : String(somId).replace(/[^0-9A-Za-z_-]/g, "");
+
+  const svgNode = document.querySelector(`.som-box-group[data-som-id="${safeId}"]`);
   if (svgNode) svgNode.classList.add("is-highlighted");
 
-  const treeNode = document.querySelector(`.tree-node[data-som-id="${somId}"]`);
+  const treeNode = document.querySelector(`.tree-node[data-som-id="${safeId}"]`);
   if (treeNode) {
     treeNode.classList.add("is-highlighted");
     if (source === "viewport" && state.activeTab === "tree") {
@@ -1123,7 +1221,10 @@ function setHighlightedSom(somId, source) {
 function selectSomBox(somId) {
   state.selectedSomId = somId;
   document.querySelectorAll(".som-box-group.is-selected").forEach((n) => n.classList.remove("is-selected"));
-  const target = document.querySelector(`.som-box-group[data-som-id="${somId}"]`);
+  const safeId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(String(somId))
+    : String(somId).replace(/[^0-9A-Za-z_-]/g, "");
+  const target = document.querySelector(`.som-box-group[data-som-id="${safeId}"]`);
   if (target) target.classList.add("is-selected");
   updateSelectedSomBar();
 }
@@ -1368,12 +1469,17 @@ function renderWindowControls() {
 async function toggleFocusLock(windowId = null, shouldLock = null) {
   const wantLock = shouldLock !== null ? shouldLock : !state.focusLock;
   const targetId = windowId ?? state.activeWindow?.id ?? state.windows[0]?.id;
-  const args = wantLock
-    ? (targetId !== undefined ? { lock: true, window_id: targetId } : { lock: true })
-    : { lock: false };
-  await invokeMcpTool("window_lock", args);
-  await refreshStatus();
-  renderWindowControls();
+  const body = wantLock
+    ? (targetId !== undefined ? { action: "lock", window_id: targetId } : { action: "lock" })
+    : { action: "unlock" };
+  try {
+    await apiFetch("/api/focus-lock", { method: "POST", body });
+    showToast(wantLock ? "Operator Focus-Lock engaged" : "Operator Focus-Lock released", "ok");
+    await Promise.all([refreshStatus(), refreshInspect()]);
+    renderWindowControls();
+  } catch (err) {
+    showToast(`Focus-Lock error: ${err.message}`, "err");
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -1466,7 +1572,10 @@ async function resolveConfirmation(token, approve) {
 }
 
 async function runRedTeamAttack(scenario) {
-  const btn = document.querySelector(`.attack-btn[data-scenario="${scenario}"]`);
+  const safeScenario = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(String(scenario))
+    : String(scenario).replace(/[^0-9A-Za-z_-]/g, "");
+  const btn = document.querySelector(`.attack-btn[data-scenario="${safeScenario}"]`);
   if (btn) btn.disabled = true;
   try {
     const res = await apiFetch("/api/safety/test-attack", {
@@ -1596,7 +1705,8 @@ function renderAccessibilityTree() {
     for (const node of nodes || []) {
       const filteredChildren = filterTree(node.children || []);
       const isSens = Boolean(node.sensitive || node.role === "password_field");
-      const hay = `${node.name || ""} ${node.role || ""} ${node.node_id || ""} ${node.value || ""} #${node.som_id}`.toLowerCase();
+      const safeVal = isSens ? "" : (node.value || "");
+      const hay = `${node.name || ""} ${node.role || ""} ${node.node_id || ""} ${safeVal} #${node.som_id}`.toLowerCase();
       const matchesSelf = (!q || hay.includes(q)) && (!sensOnly || isSens);
       if (matchesSelf || filteredChildren.length > 0) {
         out.push({ ...node, children: filteredChildren });
@@ -1656,7 +1766,9 @@ function buildTreeNodeEl(node) {
         : null,
       el("span", { class: "tree-role", text: node.role || "unknown" }),
       el("span", { class: "tree-name", dir: "auto", text: node.name || node.node_id || "(unnamed)" }),
-      node.value ? el("span", { class: "tree-value", dir: "auto", text: node.value }) : null,
+      node.value
+        ? el("span", { class: "tree-value", dir: "auto", text: isSens ? "[REDACTED]" : node.value })
+        : null,
       isSens ? el("span", { class: "chip chip-crimson", text: "SENSITIVE 🔒" }) : null,
       el("span", { class: "tree-coords tabular-nums", text: `(${b.x},${b.y} ${b.w}×${b.h})` })
     ),
@@ -1706,56 +1818,100 @@ function updateSpeechStatusLabel() {
   lbl.textContent = supported ? t("speech_available") : t("speech_unavailable");
 }
 
-function startVadVisualizer() {
+function drawVadIdle() {
+  const canvas = $("vad-canvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, h / 2);
+  ctx.lineTo(w, h / 2);
+  ctx.stroke();
+
+  const barCount = 44;
+  const gap = 3;
+  const barW = Math.max(3, (w - (barCount - 1) * gap - 24) / barCount);
+  const startX = 12;
+  const barH = 4;
+  const y = (h - barH) / 2;
+
+  ctx.fillStyle = state.killSwitch.tripped
+    ? "rgba(239, 68, 68, 0.75)"
+    : "rgba(56, 189, 248, 0.28)";
+  for (let i = 0; i < barCount; i++) {
+    ctx.fillRect(startX + i * (barW + gap), y, barW, barH);
+  }
+
+  const dbEl = $("vad-db-label");
+  if (dbEl) {
+    dbEl.textContent = state.killSwitch.tripped
+      ? "VOCAL HALT"
+      : state.micActive
+      ? "VAD: LISTENING"
+      : "VAD: STANDBY";
+  }
+}
+
+function stopVadLoop() {
+  if (state.vadRafId !== null) {
+    cancelAnimationFrame(state.vadRafId);
+    state.vadRafId = null;
+  }
+  state.vadEnergy = 0;
+}
+
+function startVadLoop() {
+  stopVadLoop();
+  if (!state.micActive || !state.analyser || document.hidden) {
+    drawVadIdle();
+    return;
+  }
+
   const canvas = $("vad-canvas");
   if (!canvas) return;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
 
   const barCount = 44;
-  const freqBuf = new Uint8Array(64);
+  const freqBuf = new Uint8Array(state.analyser.frequencyBinCount);
 
   const drawFrame = () => {
+    if (!state.micActive || !state.analyser || document.hidden) {
+      state.vadRafId = null;
+      drawVadIdle();
+      return;
+    }
+
     const w = canvas.width;
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle baseline grid
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.12)";
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, h / 2);
     ctx.lineTo(w, h / 2);
     ctx.stroke();
 
-    const now = performance.now();
-    const isBurst = now < state.vadPulseUntil;
-    let energy = 0.06;
-
-    if (state.micActive && state.analyser) {
-      state.analyser.getByteFrequencyData(freqBuf);
-      let sum = 0;
-      for (let i = 0; i < 32; i++) sum += freqBuf[i];
-      energy = Math.min(1, (sum / (32 * 255)) * 1.9);
-    } else if (state.micActive) {
-      energy = 0.35 + Math.abs(Math.sin(state.vadPhase * 2.1)) * 0.35;
-    } else if (isBurst) {
-      energy = 0.68;
-    }
-
-    state.vadEnergy = state.vadEnergy * 0.78 + energy * 0.22;
-    state.vadPhase += state.prefersReducedMotion ? 0.01 : 0.065;
+    state.analyser.getByteFrequencyData(freqBuf);
+    const binSpan = Math.min(32, freqBuf.length);
+    let sum = 0;
+    for (let i = 0; i < binSpan; i++) sum += freqBuf[i];
+    const energy = binSpan > 0 ? Math.min(1, (sum / (binSpan * 255)) * 1.9) : 0;
+    state.vadEnergy = state.vadEnergy * 0.72 + energy * 0.28;
 
     const dbEl = $("vad-db-label");
     if (dbEl) {
-      const stateTxt = state.killSwitch.tripped
+      dbEl.textContent = state.killSwitch.tripped
         ? "VOCAL HALT"
-        : state.micActive
-        ? `VAD: ACTIVE ${(state.vadEnergy * 100).toFixed(0)}%`
-        : isBurst
-        ? "VAD: PROCESSING"
-        : "VAD: STANDBY";
-      dbEl.textContent = stateTxt;
+        : `VAD: LIVE ${(state.vadEnergy * 100).toFixed(0)}%`;
     }
 
     const gap = 3;
@@ -1763,34 +1919,22 @@ function startVadVisualizer() {
     const startX = 12;
 
     for (let i = 0; i < barCount; i++) {
-      const norm = i / (barCount - 1);
-      const envelope = Math.sin(norm * Math.PI);
-      let amp = 0.08;
-      if (state.micActive && state.analyser) {
-        amp = (freqBuf[i % 32] / 255) * 0.88 + 0.06;
-      } else {
-        const wave = Math.abs(Math.sin(state.vadPhase + i * 0.37) * Math.cos(state.vadPhase * 0.6 - i * 0.19));
-        amp = 0.08 + state.vadEnergy * envelope * (0.35 + 0.65 * wave);
-      }
-
+      const binIdx = binSpan > 0 ? Math.floor((i / barCount) * binSpan) : 0;
+      const amp = (freqBuf[binIdx] / 255) * 0.9 + 0.05;
       const barH = Math.max(4, amp * (h - 22));
       const x = startX + i * (barW + gap);
       const y = (h - barH) / 2;
 
-      if (state.killSwitch.tripped) {
-        ctx.fillStyle = "rgba(239, 68, 68, 0.85)";
-      } else if (state.micActive || isBurst) {
-        ctx.fillStyle = i % 3 === 0 ? "#10b981" : "#38bdf8";
-      } else {
-        ctx.fillStyle = "rgba(56, 189, 248, 0.35)";
-      }
+      ctx.fillStyle = state.killSwitch.tripped
+        ? "rgba(239, 68, 68, 0.85)"
+        : i % 3 === 0 ? "#10b981" : "#38bdf8";
       ctx.fillRect(x, y, barW, barH);
     }
 
-    requestAnimationFrame(drawFrame);
+    state.vadRafId = requestAnimationFrame(drawFrame);
   };
 
-  requestAnimationFrame(drawFrame);
+  state.vadRafId = requestAnimationFrame(drawFrame);
 }
 
 async function toggleMicrophone() {
@@ -1824,6 +1968,7 @@ async function toggleMicrophone() {
         statusBadge.textContent = t("voice_listening");
         statusBadge.className = "chip chip-crimson";
       }
+      drawVadIdle();
     };
 
     rec.onresult = (event) => {
@@ -1835,7 +1980,6 @@ async function toggleMicrophone() {
       }
       const input = $("voice-text-input");
       if (input) input.value = transcript.trim();
-      state.vadPulseUntil = performance.now() + 800;
       if (isFinal && transcript.trim()) {
         submitVoiceCommand(transcript.trim());
       }
@@ -1853,10 +1997,14 @@ async function toggleMicrophone() {
     state.speechRecognition = rec;
     rec.start();
 
-    // Optional Web Audio analyser for real waveform levels (non-blocking)
+    // Optional Web Audio analyser for real microphone frequency levels
     if (navigator.mediaDevices?.getUserMedia) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!state.micActive) {
+          stream.getTracks().forEach((tr) => tr.stop());
+          return;
+        }
         state.micStream = stream;
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (AudioCtx) {
@@ -1865,9 +2013,10 @@ async function toggleMicrophone() {
           state.analyser = state.audioCtx.createAnalyser();
           state.analyser.fftSize = 128;
           src.connect(state.analyser);
+          startVadLoop();
         }
       } catch {
-        // Proceed smoothly with synthetic VAD bars
+        drawVadIdle();
       }
     }
   } catch (err) {
@@ -1878,6 +2027,7 @@ async function toggleMicrophone() {
 
 function stopMicrophone() {
   state.micActive = false;
+  stopVadLoop();
   if (state.speechRecognition) {
     try { state.speechRecognition.stop(); } catch { /* ignore */ }
     state.speechRecognition = null;
@@ -1900,6 +2050,7 @@ function stopMicrophone() {
     statusBadge.textContent = t("voice_ready");
     statusBadge.className = "chip chip-cyan";
   }
+  drawVadIdle();
 }
 
 async function submitVoiceCommand(text) {
@@ -1907,7 +2058,6 @@ async function submitVoiceCommand(text) {
   if (!clean) return;
   const input = $("voice-text-input");
   if (input) input.value = clean;
-  state.vadPulseUntil = performance.now() + 1400;
 
   const execute = Boolean($("voice-execute-toggle")?.checked ?? true);
   try {
@@ -2243,13 +2393,19 @@ function connectWebSocket() {
     state.wsTimer = null;
   }
 
+  if (!state.authToken) {
+    setWsStatus("offline");
+    renderAuthBanner(true);
+    return;
+  }
+
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const url = `${proto}//${location.host}/ws`;
   setWsStatus("syncing");
 
   let ws;
   try {
-    ws = new WebSocket(url);
+    ws = new WebSocket(url, [`talon-auth.${state.authToken}`]);
   } catch {
     scheduleWsReconnect();
     return;
@@ -2259,6 +2415,7 @@ function connectWebSocket() {
   ws.addEventListener("open", () => {
     state.wsRetries = 0;
     setWsStatus("live");
+    renderAuthBanner(false);
     // Re-hydrate fresh state on every connect/reconnect
     bootstrapAll();
   });
@@ -2276,7 +2433,7 @@ function connectWebSocket() {
   ws.addEventListener("close", () => {
     if (state.ws === ws) state.ws = null;
     setWsStatus("offline");
-    scheduleWsReconnect();
+    if (state.authToken) scheduleWsReconnect();
   });
 
   ws.addEventListener("error", () => {
@@ -2285,6 +2442,7 @@ function connectWebSocket() {
 }
 
 function scheduleWsReconnect() {
+  if (!state.authToken) return;
   const delay = Math.min(15000, 1000 * Math.pow(2, state.wsRetries));
   state.wsRetries = Math.min(state.wsRetries + 1, 5);
   state.wsTimer = window.setTimeout(connectWebSocket, delay);
@@ -2295,6 +2453,12 @@ function handleWsEvent(msg) {
   const { type, data } = msg;
 
   switch (type) {
+    case "status":
+      if (data && typeof data === "object") {
+        applyStatusPayload(data);
+      }
+      break;
+
     case "screen_update":
       if (data && (data.image_png_base64 || data.som_png_b64 || data.som_boxes)) {
         applyInspectSnapshot(data);
@@ -2329,6 +2493,7 @@ function handleWsEvent(msg) {
           reason: data.reason || ""
         };
         renderKillSwitchState();
+        if (state.vadRafId === null) drawVadIdle();
         showToast(
           state.killSwitch.tripped
             ? `KILL-SWITCH TRIPPED: ${state.killSwitch.reason || "Automation halted"}`
@@ -2341,7 +2506,6 @@ function handleWsEvent(msg) {
 
     case "voice_event":
       if (data && typeof data === "object") {
-        state.vadPulseUntil = performance.now() + 1200;
         renderVoiceResult(data);
       }
       refreshStatus();
@@ -2377,6 +2541,11 @@ function bindEvents() {
     applyLanguage(state.lang === "en" ? "ar" : "en");
   });
 
+  // Session auth token entry button
+  $("auth-banner-enter")?.addEventListener("click", () => {
+    promptForAuthToken();
+  });
+
   // Policy Mode switcher
   $("policy-mode-select")?.addEventListener("change", async (ev) => {
     const mode = ev.target.value;
@@ -2394,7 +2563,7 @@ function bindEvents() {
   // Kill-Switch top button & banner reset
   const handleKillToggle = async (forceReset = false) => {
     const action = (forceReset || state.killSwitch.tripped) ? "reset" : "trip";
-    const reason = action === "trip" ? "operator_mission_control_button" : "operator_manual_reset";
+    const reason = action === "trip" ? "operator_control_center_button" : "operator_manual_reset";
     try {
       const res = await apiFetch("/api/kill-switch", {
         method: "POST",
@@ -2405,6 +2574,7 @@ function bindEvents() {
         reason: res?.reason ?? (action === "trip" ? reason : "")
       };
       renderKillSwitchState();
+      if (state.vadRafId === null) drawVadIdle();
       showToast(action === "trip" ? "Emergency Kill-Switch ENGAGED!" : "Kill-Switch Reset — System Armed", action === "trip" ? "err" : "ok");
       await Promise.all([refreshStatus(), refreshAudit()]);
     } catch (err) {
@@ -2445,9 +2615,14 @@ function bindEvents() {
       state.autoPollTimer = null;
     }
     if (state.autoPoll) {
-      state.autoPollTimer = window.setInterval(() => {
-        refreshInspect();
-        refreshStatus();
+      state.autoPollTimer = window.setInterval(async () => {
+        if (document.hidden || state.autoPollInFlight || !state.authToken) return;
+        state.autoPollInFlight = true;
+        try {
+          await Promise.all([refreshInspect(), refreshStatus()]);
+        } finally {
+          state.autoPollInFlight = false;
+        }
       }, 2200);
       showToast("Auto-Sync active (2.2s)", "ok");
     } else {
@@ -2613,12 +2788,22 @@ function bindEvents() {
   motionMq.addEventListener?.("change", (ev) => {
     state.prefersReducedMotion = ev.matches;
   });
+
+  // Pause live VAD rendering when tab is hidden; resume if mic is active
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      stopVadLoop();
+    } else if (state.micActive && state.analyser) {
+      startVadLoop();
+    }
+  });
 }
 
 // ----------------------------------------------------------------------------
 // 18. BOOTSTRAP
 // ----------------------------------------------------------------------------
 async function bootstrapAll() {
+  if (!state.authToken) return;
   await Promise.all([
     refreshStatus(),
     refreshInspect(),
@@ -2646,14 +2831,19 @@ function init() {
   renderSafetyEvents();
   renderVoiceResult({ steps: [] });
   renderMcpHistory();
-  startVadVisualizer();
+  drawVadIdle();
 
   // Live 1-second TTL countdown for pending HMAC approvals
   window.setInterval(tickPendingTimers, 1000);
 
-  // Initial hydration + live WebSocket subscription
-  bootstrapAll();
-  connectWebSocket();
+  // Extract session bearer token from URL fragment or sessionStorage before calling protected APIs
+  const hasToken = bootstrapAuthToken();
+  if (hasToken) {
+    bootstrapAll();
+    connectWebSocket();
+  } else {
+    setWsStatus("offline");
+  }
 }
 
 if (document.readyState === "loading") {

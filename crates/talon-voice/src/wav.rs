@@ -53,6 +53,26 @@ impl fmt::Display for WavError {
 
 impl std::error::Error for WavError {}
 
+/// Minimum accepted PCM sample rate in Hz (prevents extreme resampling OOM amplification).
+pub const MIN_SAMPLE_RATE: u32 = 8_000;
+/// Maximum accepted PCM sample rate in Hz.
+pub const MAX_SAMPLE_RATE: u32 = 192_000;
+/// Maximum decoded/resampled PCM16 sample count (2,000,000 samples = 4 MB PCM; ~125 s @ 16 kHz mono).
+pub const MAX_WAV_SAMPLES: usize = 2_000_000;
+
+/// Canonical 16-byte Microsoft `KSDATAFORMAT_SUBTYPE_PCM` GUID (`00000001-0000-0010-8000-00aa00389b71`).
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+#[inline]
+fn validate_sample_rate(sample_rate: u32) -> Result<(), WavError> {
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+        return Err(WavError::InvalidSampleRate(sample_rate));
+    }
+    Ok(())
+}
+
 /// Uncompressed 16-bit signed linear PCM audio (mono or interleaved stereo).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WavAudio {
@@ -64,11 +84,16 @@ pub struct WavAudio {
 impl WavAudio {
     /// Creates a validated `WavAudio` container.
     pub fn new(sample_rate: u32, channels: u16, samples: Vec<i16>) -> Result<Self, WavError> {
-        if sample_rate == 0 {
-            return Err(WavError::InvalidSampleRate(sample_rate));
-        }
+        validate_sample_rate(sample_rate)?;
         if channels != 1 && channels != 2 {
             return Err(WavError::UnsupportedChannels(channels));
+        }
+        if samples.len() > MAX_WAV_SAMPLES {
+            return Err(WavError::InvalidDataLength(format!(
+                "sample count {} exceeds maximum allowed {}",
+                samples.len(),
+                MAX_WAV_SAMPLES
+            )));
         }
         if !samples.len().is_multiple_of(channels as usize) {
             return Err(WavError::InvalidDataLength(format!(
@@ -95,8 +120,13 @@ impl WavAudio {
 
     /// Creates mono PCM16 `WavAudio` from normalized floating-point samples in `[-1.0, 1.0]`.
     pub fn from_f32_mono(sample_rate: u32, samples: &[f32]) -> Result<Self, WavError> {
-        if sample_rate == 0 {
-            return Err(WavError::InvalidSampleRate(sample_rate));
+        validate_sample_rate(sample_rate)?;
+        if samples.len() > MAX_WAV_SAMPLES {
+            return Err(WavError::InvalidDataLength(format!(
+                "sample count {} exceeds maximum allowed {}",
+                samples.len(),
+                MAX_WAV_SAMPLES
+            )));
         }
         let pcm: Vec<i16> = samples.iter().map(|&s| f32_to_i16(s)).collect();
         Ok(Self {
@@ -157,15 +187,21 @@ impl WavAudio {
 
     /// Resamples mono audio to `target_sample_rate` using linear interpolation.
     pub fn resample_mono_i16(&self, target_sample_rate: u32) -> Result<Vec<i16>, WavError> {
-        if target_sample_rate == 0 {
-            return Err(WavError::InvalidSampleRate(target_sample_rate));
-        }
+        validate_sample_rate(self.sample_rate)?;
+        validate_sample_rate(target_sample_rate)?;
         let mono = self.to_mono_i16();
         if self.sample_rate == target_sample_rate || mono.is_empty() {
             return Ok(mono);
         }
         let ratio = (self.sample_rate as f64) / (target_sample_rate as f64);
-        let out_len = ((mono.len() as f64) / ratio).round().max(1.0) as usize;
+        let out_len_f = ((mono.len() as f64) / ratio).round().max(1.0);
+        if !out_len_f.is_finite() || out_len_f > (MAX_WAV_SAMPLES as f64) {
+            return Err(WavError::InvalidDataLength(format!(
+                "resampled length exceeds maximum allowed {} samples",
+                MAX_WAV_SAMPLES
+            )));
+        }
+        let out_len = out_len_f as usize;
         let mut out = Vec::with_capacity(out_len);
         let last_idx = mono.len() - 1;
         for i in 0..out_len {
@@ -216,11 +252,16 @@ pub fn f32_to_i16(sample: f32) -> i16 {
 
 /// Encodes a `WavAudio` struct as a canonical 44-byte-header RIFF/WAVE PCM16 byte vector.
 pub fn encode_wav(audio: &WavAudio) -> Result<Vec<u8>, WavError> {
-    if audio.sample_rate == 0 {
-        return Err(WavError::InvalidSampleRate(audio.sample_rate));
-    }
+    validate_sample_rate(audio.sample_rate)?;
     if audio.channels != 1 && audio.channels != 2 {
         return Err(WavError::UnsupportedChannels(audio.channels));
+    }
+    if audio.samples.len() > MAX_WAV_SAMPLES {
+        return Err(WavError::InvalidDataLength(format!(
+            "sample count {} exceeds maximum allowed {}",
+            audio.samples.len(),
+            MAX_WAV_SAMPLES
+        )));
     }
     if !audio.samples.len().is_multiple_of(audio.channels as usize) {
         return Err(WavError::InvalidDataLength(format!(
@@ -275,9 +316,9 @@ pub fn encode_wav(audio: &WavAudio) -> Result<Vec<u8>, WavError> {
 
 /// Decodes a RIFF/WAVE PCM16 mono or stereo byte slice.
 ///
-/// Gracefully skips non-audio RIFF chunks (`LIST`, `JUNK`, `FACT`, `INFO`, etc.)
-/// including odd-length RIFF word-alignment pad bytes, and supports both standard
-/// PCM (`format_tag = 1`) and WAVE_FORMAT_EXTENSIBLE (`0xFFFE`) with PCM SubFormat.
+/// Skips non-audio RIFF chunks (`LIST`, `JUNK`, `FACT`, `INFO`, etc.) including odd-length
+/// RIFF word-alignment pad bytes, and supports both standard PCM (`format_tag = 1`) and
+/// WAVE_FORMAT_EXTENSIBLE (`0xFFFE`) with exact `KSDATAFORMAT_SUBTYPE_PCM` SubFormat GUID.
 pub fn decode_wav(bytes: &[u8]) -> Result<WavAudio, WavError> {
     if bytes.len() < 12 {
         return Err(WavError::UnexpectedEof("header shorter than 12 bytes"));
@@ -294,10 +335,12 @@ pub fn decode_wav(bytes: &[u8]) -> Result<WavAudio, WavError> {
     let mut fmt_sample_rate: Option<u32> = None;
     let mut raw_data_slice: Option<&[u8]> = None;
 
-    while offset + 8 <= bytes.len() {
+    while let Some(payload_start) = offset.checked_add(8) {
+        if payload_start > bytes.len() {
+            break;
+        }
         let chunk_id = &bytes[offset..offset + 4];
         let chunk_size = read_u32_le(bytes, offset + 4)? as usize;
-        let payload_start = offset + 8;
         let payload_end = payload_start
             .checked_add(chunk_size)
             .ok_or(WavError::UnexpectedEof("chunk size arithmetic overflow"))?;
@@ -307,6 +350,9 @@ pub fn decode_wav(bytes: &[u8]) -> Result<WavAudio, WavError> {
         let payload = &bytes[payload_start..payload_end];
 
         if chunk_id == b"fmt " {
+            if fmt_channels.is_some() {
+                return Err(WavError::InvalidHeader("duplicate fmt chunk"));
+            }
             if payload.len() < 16 {
                 return Err(WavError::InvalidHeader("fmt chunk shorter than 16 bytes"));
             }
@@ -315,27 +361,24 @@ pub fn decode_wav(bytes: &[u8]) -> Result<WavAudio, WavError> {
             let sample_rate = read_u32_le(payload, 4)?;
             let bits_per_sample = read_u16_le(payload, 14)?;
 
-            let effective_tag = if format_tag == 0xFFFE {
-                // WAVE_FORMAT_EXTENSIBLE: SubFormat GUID starts at offset 24; first u16 is format tag.
+            if format_tag == 0xFFFE {
+                // WAVE_FORMAT_EXTENSIBLE: validate full 16-byte KSDATAFORMAT_SUBTYPE_PCM GUID.
                 if payload.len() < 40 {
                     return Err(WavError::InvalidHeader(
                         "extensible fmt chunk shorter than 40 bytes",
                     ));
                 }
-                read_u16_le(payload, 24)?
-            } else {
-                format_tag
-            };
-
-            if effective_tag != 1 {
-                return Err(WavError::UnsupportedFormat(effective_tag));
+                if &payload[24..40] != KSDATAFORMAT_SUBTYPE_PCM.as_slice() {
+                    let sub_tag = read_u16_le(payload, 24)?;
+                    return Err(WavError::UnsupportedFormat(sub_tag));
+                }
+            } else if format_tag != 1 {
+                return Err(WavError::UnsupportedFormat(format_tag));
             }
             if channels != 1 && channels != 2 {
                 return Err(WavError::UnsupportedChannels(channels));
             }
-            if sample_rate == 0 {
-                return Err(WavError::InvalidSampleRate(sample_rate));
-            }
+            validate_sample_rate(sample_rate)?;
             if bits_per_sample != 16 {
                 return Err(WavError::UnsupportedBitsPerSample(bits_per_sample));
             }
@@ -343,11 +386,16 @@ pub fn decode_wav(bytes: &[u8]) -> Result<WavAudio, WavError> {
             fmt_channels = Some(channels);
             fmt_sample_rate = Some(sample_rate);
         } else if chunk_id == b"data" {
+            if raw_data_slice.is_some() {
+                return Err(WavError::InvalidHeader("duplicate data chunk"));
+            }
             raw_data_slice = Some(payload);
         }
 
         // RIFF chunks are word-aligned (padded by 1 byte if chunk_size is odd).
-        let padded = chunk_size + (chunk_size & 1);
+        let padded = chunk_size
+            .checked_add(chunk_size & 1)
+            .ok_or(WavError::UnexpectedEof("chunk pad overflow"))?;
         offset = payload_start
             .checked_add(padded)
             .ok_or(WavError::UnexpectedEof("chunk offset overflow"))?;
@@ -365,8 +413,15 @@ pub fn decode_wav(bytes: &[u8]) -> Result<WavAudio, WavError> {
             frame_bytes
         )));
     }
+    let sample_count = data.len() / 2;
+    if sample_count > MAX_WAV_SAMPLES {
+        return Err(WavError::InvalidDataLength(format!(
+            "sample count {} exceeds maximum allowed {}",
+            sample_count, MAX_WAV_SAMPLES
+        )));
+    }
 
-    let mut samples = Vec::with_capacity(data.len() / 2);
+    let mut samples = Vec::with_capacity(sample_count);
     for &pair in data.as_chunks::<2>().0 {
         samples.push(i16::from_le_bytes(pair));
     }
@@ -517,12 +572,31 @@ pub fn generate_synthetic_speech(
     background_noise_std: f32,
     seed: u64,
 ) -> Result<WavAudio, WavError> {
-    if sample_rate == 0 {
-        return Err(WavError::InvalidSampleRate(sample_rate));
+    validate_sample_rate(sample_rate)?;
+
+    let mut total_samples: usize = 0;
+    for seg in segments {
+        let dur_ms = match *seg {
+            SyntheticSegment::Silence { duration_ms }
+            | SyntheticSegment::Tone { duration_ms, .. }
+            | SyntheticSegment::VoicedFormant { duration_ms, .. }
+            | SyntheticSegment::NoiseBurst { duration_ms, .. }
+            | SyntheticSegment::ImpulseClick { duration_ms, .. } => duration_ms,
+        };
+        let n = ms_to_samples(sample_rate, dur_ms);
+        total_samples = total_samples
+            .checked_add(n.max(usize::from(matches!(seg, SyntheticSegment::ImpulseClick { .. }))))
+            .ok_or_else(|| WavError::InvalidDataLength("synthetic clip length overflow".into()))?;
+        if total_samples > MAX_WAV_SAMPLES {
+            return Err(WavError::InvalidDataLength(format!(
+                "synthetic clip exceeds maximum allowed {} samples",
+                MAX_WAV_SAMPLES
+            )));
+        }
     }
 
     let mut rng = DeterministicRng::new(seed);
-    let mut signal: Vec<f32> = Vec::new();
+    let mut signal: Vec<f32> = Vec::with_capacity(total_samples);
     let sr = sample_rate as f32;
 
     for seg in segments {
@@ -537,14 +611,12 @@ pub fn generate_synthetic_speech(
                 amplitude,
             } => {
                 let n = ms_to_samples(sample_rate, duration_ms);
-                let base = signal.len();
                 signal.reserve(n);
                 for i in 0..n {
                     let t = (i as f32) / sr;
                     let val = amplitude * (2.0 * PI * freq_hz * t).sin();
                     signal.push(val);
                 }
-                let _ = base;
             }
             SyntheticSegment::VoicedFormant {
                 duration_ms,
@@ -730,6 +802,31 @@ mod tests {
         assert!(matches!(
             decode_wav(&bad_fmt),
             Err(WavError::UnsupportedFormat(3))
+        ));
+
+        // Reject sample_rate = 1 Hz OOM amplification vector!
+        let mut oom_sr = encode_wav(&WavAudio::mono_16k(vec![0; 16])).unwrap();
+        oom_sr[24..28].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            decode_wav(&oom_sr),
+            Err(WavError::InvalidSampleRate(1))
+        ));
+
+        // Reject out-of-range high sample rate
+        let mut high_sr = encode_wav(&WavAudio::mono_16k(vec![0; 16])).unwrap();
+        high_sr[24..28].copy_from_slice(&500_000u32.to_le_bytes());
+        assert!(matches!(
+            decode_wav(&high_sr),
+            Err(WavError::InvalidSampleRate(500_000))
+        ));
+
+        // Reject duplicate data chunks
+        let valid = encode_wav(&WavAudio::mono_16k(vec![0; 4])).unwrap();
+        let mut dup = valid.clone();
+        dup.extend_from_slice(&valid[36..]);
+        assert!(matches!(
+            decode_wav(&dup),
+            Err(WavError::InvalidHeader("duplicate data chunk"))
         ));
     }
 

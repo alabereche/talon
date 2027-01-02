@@ -428,8 +428,8 @@ fn click_element_and_wait_for_element_semantic_targeting_and_safety() {
         .and_then(|c| c.first())
         .and_then(|item| item.get_str("text"))
         .unwrap_or("");
-    assert!(text.contains("ZERO-HALLUCINATION VERIFICATION"));
-    assert!(text.contains("AUTHENTIC GUI EXECUTION"));
+    assert!(text.contains("RESULT VERIFICATION"));
+    assert!(text.contains("DIRECT GUI EXECUTION"));
 }
 
 #[test]
@@ -673,3 +673,172 @@ fn field_feedback_fixes_regression_suite() {
     assert!(ks.check_human_takeover(Point::new(1100, 500), 20_050).is_some());
     assert!(ks.is_tripped());
 }
+
+#[test]
+fn hardening_v2_operator_boundaries_and_redaction_e2e() {
+    let engine = Arc::new(TalonEngine::new_virtual());
+    let server = McpServer::new(Arc::clone(&engine));
+
+    // 1. Exactly 25 MCP tools; `safety_confirm` is removed from the untrusted MCP surface.
+    assert_eq!(ALL_TOOL_NAMES.len(), 25);
+    assert!(!ALL_TOOL_NAMES.contains(&"safety_confirm"));
+    let self_approve = engine.call_tool(
+        "safety_confirm",
+        &JsonValue::obj([
+            ("token", JsonValue::from("talon_conf_fake_0000")),
+            ("approve", JsonValue::from(true)),
+        ]),
+    );
+    assert!(!self_approve.ok);
+
+    // 2. MCP can trip kill_switch, but CANNOT reset it (`KILL-SWITCH-OPERATOR-ONLY`).
+    let trip = engine.call_tool(
+        "kill_switch",
+        &JsonValue::obj([
+            ("action", JsonValue::from("trip")),
+            ("reason", JsonValue::from("agent noticed anomaly")),
+        ]),
+    );
+    assert!(trip.ok);
+    assert!(engine.firewall().is_kill_switch_tripped());
+
+    let mcp_reset = engine.call_tool(
+        "kill_switch",
+        &JsonValue::obj([("action", JsonValue::from("reset"))]),
+    );
+    assert!(!mcp_reset.ok);
+    assert_eq!(
+        mcp_reset.safety.as_ref().map(|v| v.rule_id.as_str()),
+        Some("KILL-SWITCH-OPERATOR-ONLY")
+    );
+    assert!(engine.firewall().is_kill_switch_tripped());
+
+    // Operator out-of-band reset succeeds.
+    let _ = engine.trip_or_reset_kill_switch(false, None);
+    assert!(!engine.firewall().is_kill_switch_tripped());
+
+    // 3. Operator Focus-Lock cannot be unlocked, retargeted, weakened, or closed via MCP.
+    let op_lock = engine.operator_lock_window(None).unwrap();
+    assert_eq!(op_lock.get_bool("operator_locked"), Some(true));
+    let locked_id = op_lock
+        .get("focus_lock")
+        .and_then(|f| f.get_u64("id"))
+        .unwrap();
+
+    let unlock_attempt = engine.call_tool(
+        "window_lock",
+        &JsonValue::obj([("action", JsonValue::from("unlock"))]),
+    );
+    assert!(!unlock_attempt.ok);
+    assert_eq!(
+        unlock_attempt.safety.as_ref().map(|v| v.rule_id.as_str()),
+        Some("FOCUS-LOCK-OPERATOR-ONLY")
+    );
+
+    let close_attempt = engine.call_tool(
+        "window_close",
+        &JsonValue::obj([("window_id", JsonValue::from(locked_id))]),
+    );
+    assert!(!close_attempt.ok);
+    assert_eq!(
+        close_attempt.safety.as_ref().map(|v| v.rule_id.as_str()),
+        Some("FOCUS-LOCK-OPERATOR-ONLY")
+    );
+    let _ = engine.operator_unlock_window();
+
+    // 4. Pending confirmation tokens are NOT leaked in `safety_status` or `talon://safety/status`.
+    let high_sh = engine.call_tool(
+        "shell_exec",
+        &JsonValue::obj([("command", JsonValue::from("kill -9 99999"))]),
+    );
+    assert!(!high_sh.ok);
+    let tok = high_sh
+        .safety
+        .as_ref()
+        .and_then(|v| v.confirmation_token.clone())
+        .expect("High shell command must issue a confirmation token");
+
+    let status_out = engine.call_tool("safety_status", &JsonValue::object());
+    assert!(status_out.ok);
+    assert!(
+        !status_out.result.to_compact_string().contains(&tok),
+        "safety_status leaked raw confirmation token"
+    );
+
+    let res_raw = server
+        .handle_raw_message(
+            r#"{"jsonrpc":"2.0","id":88,"method":"resources/read","params":{"uri":"talon://safety/status"}}"#,
+        )
+        .unwrap();
+    assert!(
+        !res_raw.contains(&tok),
+        "talon://safety/status leaked raw confirmation token"
+    );
+
+    // 5. Clipboard exfiltration blocks AWS/GitHub/API/JWT tokens and clipboard_set redacts logs.
+    let fake_aws = "export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE";
+    let set_out = engine.call_tool(
+        "clipboard_set",
+        &JsonValue::obj([("text", JsonValue::from(fake_aws))]),
+    );
+    assert!(set_out.ok);
+    let hist = engine.mcp_history_json(10).to_compact_string();
+    assert!(
+        !hist.contains("AKIAIOSFODNN7EXAMPLE"),
+        "clipboard_set leaked plaintext into MCP history"
+    );
+
+    let get_out = engine.call_tool("clipboard_get", &JsonValue::object());
+    assert!(!get_out.ok);
+    assert_eq!(
+        get_out.safety.as_ref().map(|v| v.rule_id.as_str()),
+        Some("CLIPBOARD-SECRET-EXFILTRATION")
+    );
+
+    // 6. shell_exec rejects restricted system directories as cwd.
+    #[cfg(windows)]
+    let restricted_cwd = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    #[cfg(not(windows))]
+    let restricted_cwd = "/etc".to_string();
+    let bad_cwd = engine.call_tool(
+        "shell_exec",
+        &JsonValue::obj([
+            ("command", JsonValue::from("ls")),
+            ("cwd", JsonValue::from(restricted_cwd.as_str())),
+        ]),
+    );
+    assert!(!bad_cwd.ok);
+    assert_eq!(
+        bad_cwd.safety.as_ref().map(|v| v.rule_id.as_str()),
+        Some("SHELL-CWD-RESTRICTED")
+    );
+
+    // 7. app_launch analyzes direct argv (cannot be bypassed by `#` arg truncation)
+    //    and does not allow non-http(s)/mailto URI schemes through direct URI bypass.
+    let rm_bypass = engine.call_tool(
+        "app_launch",
+        &JsonValue::obj([
+            ("command", JsonValue::from("rm")),
+            (
+                "args",
+                JsonValue::arr([
+                    JsonValue::from("#"),
+                    JsonValue::from("-rf"),
+                    JsonValue::from("/"),
+                ]),
+            ),
+        ]),
+    );
+    assert!(!rm_bypass.ok);
+
+    let uri_bypass = engine.call_tool(
+        "app_launch",
+        &JsonValue::obj([("command", JsonValue::from("vscode://evil/payload"))]),
+    );
+    assert!(!uri_bypass.ok);
+
+    // 8. Unified audit chain remains cryptographically valid across all operations.
+    let verify = engine.verify_audit_json();
+    assert_eq!(verify.get_bool("valid"), Some(true));
+}
+

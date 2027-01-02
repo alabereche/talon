@@ -26,6 +26,8 @@ pub const VIRTUAL_SCREEN_WIDTH: u32 = 1280;
 pub const VIRTUAL_SCREEN_HEIGHT: u32 = 720;
 
 const TASKBAR_Y: i32 = 678;
+const MAX_VIRTUAL_EVENTS: usize = 1024;
+const MAX_VIRTUAL_LOG_LINES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WidgetStyle {
@@ -65,6 +67,23 @@ struct SimWindow {
     widgets: Vec<SimWidget>,
 }
 
+impl SimWindow {
+    fn push_log(&mut self, line: String) {
+        if self.log_lines.len() >= MAX_VIRTUAL_LOG_LINES {
+            let drain = self.log_lines.len() - MAX_VIRTUAL_LOG_LINES + 1;
+            self.log_lines.drain(..drain);
+        }
+        self.log_lines.push(line);
+    }
+
+    fn push_log_front(&mut self, line: String) {
+        self.log_lines.insert(0, line);
+        if self.log_lines.len() > MAX_VIRTUAL_LOG_LINES {
+            self.log_lines.truncate(MAX_VIRTUAL_LOG_LINES);
+        }
+    }
+}
+
 struct DesktopState {
     width: u32,
     height: u32,
@@ -82,6 +101,16 @@ struct DesktopState {
     events: Vec<String>,
     dirty: bool,
     cached_frame: FrameRgba,
+}
+
+impl DesktopState {
+    fn push_event(&mut self, ev: String) {
+        if self.events.len() >= MAX_VIRTUAL_EVENTS {
+            let drain = self.events.len() - MAX_VIRTUAL_EVENTS + 1;
+            self.events.drain(..drain);
+        }
+        self.events.push(ev);
+    }
 }
 
 /// Interactive, deterministic 1280x720 virtual desktop implementing [`DesktopDriver`].
@@ -228,7 +257,7 @@ impl VirtualDesktopDriver {
                 st.active_window_id = st.z_order.last().copied().unwrap_or(1001);
                 st.focused_widget = None;
             }
-            st.events.push(format!("dismiss_popups: count={}", removed));
+            st.push_event(format!("dismiss_popups: count={}", removed));
             st.dirty = true;
             render_desktop(&mut st);
         }
@@ -398,7 +427,7 @@ impl DesktopDriver for VirtualDesktopDriver {
         }
 
         if button != MouseButton::Left {
-            st.events.push(format!(
+            st.push_event(format!(
                 "mouse_click: button={} at ({},{})",
                 button, pt.x, pt.y
             ));
@@ -499,7 +528,7 @@ impl DesktopDriver for VirtualDesktopDriver {
             win.scroll_offset = (win.scroll_offset + delta).clamp(0, max_scroll);
             win.status_line = format!("Scrolled {} (offset={})", dir, win.scroll_offset);
         }
-        st.events.push(format!(
+        st.push_event(format!(
             "scroll: win={} dir={} clicks={}",
             target_win_id, dir, clicks
         ));
@@ -559,7 +588,7 @@ impl DesktopDriver for VirtualDesktopDriver {
                             }
                         }
                         st.focused_widget = Some((win_id, node_id.clone()));
-                        st.events.push(format!(
+                        st.push_event(format!(
                             "type_text: win={} widget={} chars={}",
                             win_id,
                             node_id,
@@ -612,7 +641,7 @@ impl DesktopDriver for VirtualDesktopDriver {
                     .unwrap_or(0);
                 let next_id = visible_ids[(pos + 1) % visible_ids.len()];
                 focus_window_locked(&mut st, next_id);
-                st.events.push(format!("hotkey_alt_tab: active={}", next_id));
+                st.push_event(format!("hotkey_alt_tab: active={}", next_id));
                 st.dirty = true;
             }
         } else if has_ctrl && last == "c" {
@@ -632,7 +661,7 @@ impl DesktopDriver for VirtualDesktopDriver {
                     });
                 if let Some(val) = copied {
                     st.clipboard = val;
-                    st.events.push(format!("hotkey_ctrl_c: widget={}", nid));
+                    st.push_event(format!("hotkey_ctrl_c: widget={}", nid));
                 }
             }
         } else if has_ctrl && last == "v" {
@@ -648,7 +677,7 @@ impl DesktopDriver for VirtualDesktopDriver {
                                 wd.value.clear();
                             }
                             wd.value.push_str(&clip);
-                            st.events.push(format!(
+                            st.push_event(format!(
                                 "hotkey_ctrl_v: widget={} chars={}",
                                 nid,
                                 clip.chars().count()
@@ -660,14 +689,14 @@ impl DesktopDriver for VirtualDesktopDriver {
             }
         } else if has_ctrl && last == "a" {
             st.select_all_active = true;
-            st.events.push("hotkey_ctrl_a".to_string());
+            st.push_event("hotkey_ctrl_a".to_string());
         } else if has_ctrl && last == "s" {
             let active_id = st.active_window_id;
             if let Some(win) = st.windows.iter_mut().find(|w| w.id == active_id) {
                 win.status_line = "Saved successfully (Ctrl+S)".to_string();
-                win.log_lines.push("[Ctrl+S] Document saved.".to_string());
+                win.push_log("[Ctrl+S] Document saved.".to_string());
             }
-            st.events.push(format!("hotkey_ctrl_s: win={}", active_id));
+            st.push_event(format!("hotkey_ctrl_s: win={}", active_id));
             st.dirty = true;
         } else if matches!(last, "backspace" | "bksp" | "delete" | "del") {
             if let Some((wid, nid)) = st.focused_widget.clone() {
@@ -686,7 +715,7 @@ impl DesktopDriver for VirtualDesktopDriver {
                     }
                 }
             }
-            st.events.push(format!("hotkey_{}", last));
+            st.push_event(format!("hotkey_{}", last));
         } else if matches!(last, "escape" | "esc") {
             let active_id = st.active_window_id;
             let is_popup = st
@@ -702,18 +731,18 @@ impl DesktopDriver for VirtualDesktopDriver {
                 st.focused_widget = None;
                 st.dirty = true;
             }
-            st.events.push("hotkey_escape".to_string());
+            st.push_event("hotkey_escape".to_string());
         } else if matches!(last, "return" | "enter") {
             let active_id = st.active_window_id;
             if let Some(win) = st.windows.iter_mut().find(|w| w.id == active_id) {
                 win.status_line = "Submitted via Return".to_string();
-                win.log_lines.push("[Return] Command executed.".to_string());
+                win.push_log("[Return] Command executed.".to_string());
             }
             st.events
                 .push(format!("hotkey_return: win={}", active_id));
             st.dirty = true;
         } else {
-            st.events.push(format!("hotkey: {}", norm.join("+")));
+            st.push_event(format!("hotkey: {}", norm.join("+")));
         }
 
         Ok(())
@@ -773,7 +802,7 @@ impl DesktopDriver for VirtualDesktopDriver {
             )));
         }
         focus_window_locked(&mut st, window_id);
-        st.events.push(format!("focus_window: {}", window_id));
+        st.push_event(format!("focus_window: {}", window_id));
         st.dirty = true;
         Ok(())
     }
@@ -799,7 +828,7 @@ impl DesktopDriver for VirtualDesktopDriver {
         if st.active_window_id == window_id {
             st.active_window_id = st.z_order.last().copied().unwrap_or(0);
         }
-        st.events.push(format!("close_window: {}", window_id));
+        st.push_event(format!("close_window: {}", window_id));
         st.dirty = true;
         Ok(())
     }
@@ -1010,10 +1039,10 @@ fn build_default_windows() -> Vec<SimWindow> {
             status_line: "Ready | Rust 2021 | 0 warnings".to_string(),
             scroll_offset: 0,
             log_lines: vec![
-                "[01] Compiling talon-core v0.1.0".to_string(),
-                "[02] Compiling talon-os v0.1.0 (native X11 + Virtual)".to_string(),
+                "[01] Compiling talon-core v0.2.0".to_string(),
+                "[02] Compiling talon-os v0.2.0 (native X11 + Virtual)".to_string(),
                 "[03] Linking libtalon_vision.a + libtalon_x11.a".to_string(),
-                "[04] Safety Firewall: SeniorGuard ACTIVE".to_string(),
+                "[04] Safety Firewall: Guard ACTIVE".to_string(),
                 "[05] Focus-Lock: ARMED".to_string(),
                 "[06] Kill-Switch: ARMED (28px threshold)".to_string(),
                 "[07] Ready for commands.".to_string(),
@@ -1093,7 +1122,7 @@ fn build_default_windows() -> Vec<SimWindow> {
                 },
             ],
         },
-        // 2. Enterprise Finance & Mail (Senior Safety Firewall showcase!)
+        // 2. Finance & Mail test fixture window (Safety Firewall test target)
         SimWindow {
             id: 1002,
             pid: 1102,
@@ -1214,7 +1243,7 @@ fn build_default_windows() -> Vec<SimWindow> {
                 "01. TALON Universal Computer-Use MCP Architecture".to_string(),
                 "02. Hybrid Grounding: OS Accessibility Tree + C11 Vision SoM".to_string(),
                 "03. Minimum-Jerk Cubic Bezier Trajectory Engine".to_string(),
-                "04. Senior Safety Firewall: Shell AST + Bilingual UI Guard".to_string(),
+                "04. Safety Firewall: Shell Policy + Bilingual UI Guard".to_string(),
                 "05. Focus-Lock Protection Against Mid-Flight Focus Steal".to_string(),
                 "06. Human Takeover Kill-Switch (Instant Abort on Mouse Nudge)".to_string(),
                 "07. Cryptographic HMAC-SHA256 Single-Use Confirmation Tokens".to_string(),
@@ -1343,7 +1372,7 @@ fn trigger_button_action(st: &mut DesktopState, win_id: u64, node_id: &str) {
         st.z_order.retain(|&id| id != win_id);
         st.active_window_id = st.z_order.last().copied().unwrap_or(1001);
         st.focused_widget = None;
-        st.events.push(format!("popup_dismissed: win={}", win_id));
+        st.push_event(format!("popup_dismissed: win={}", win_id));
         return;
     }
     // Handle launched app Close button
@@ -1352,7 +1381,7 @@ fn trigger_button_action(st: &mut DesktopState, win_id: u64, node_id: &str) {
         st.z_order.retain(|&id| id != win_id);
         st.active_window_id = st.z_order.last().copied().unwrap_or(1001);
         st.focused_widget = None;
-        st.events.push(format!("app_closed: win={}", win_id));
+        st.push_event(format!("app_closed: win={}", win_id));
         return;
     }
 
@@ -1363,27 +1392,23 @@ fn trigger_button_action(st: &mut DesktopState, win_id: u64, node_id: &str) {
         match node_id {
             "btn_run_tests" => {
                 win.status_line = "Tests Passed: 100% green".to_string();
-                win.log_lines
-                    .push("[RUN] cargo test -p talon-os -> ALL PASS".to_string());
+                win.push_log("[RUN] cargo test -p talon-os -> ALL PASS".to_string());
             }
             "btn_save_draft" => {
                 win.status_line = "Saved main.rs successfully".to_string();
-                win.log_lines.push("[SAVE] Wrote buffer to disk.".to_string());
+                win.push_log("[SAVE] Wrote buffer to disk.".to_string());
             }
             "btn_export_stmt" => {
                 win.status_line = "Statement exported to statement.csv".to_string();
-                win.log_lines
-                    .push("[EXPORT] CSV statement generated.".to_string());
+                win.push_log("[EXPORT] CSV statement generated.".to_string());
             }
             "btn_wire_transfer" => {
                 win.status_line = "WARNING: Wire Transfer $25,000 EXECUTED".to_string();
-                win.log_lines
-                    .push("[WIRE] Executed $25,000 transfer!".to_string());
+                win.push_log("[WIRE] Executed $25,000 transfer!".to_string());
             }
             "btn_delete_forever" => {
                 win.status_line = "CRITICAL: Permanent Deletion EXECUTED".to_string();
-                win.log_lines
-                    .push("[DELETE] Vault records permanently erased!".to_string());
+                win.push_log("[DELETE] Vault records permanently erased!".to_string());
             }
             "btn_search" => {
                 let query = win
@@ -1393,7 +1418,7 @@ fn trigger_button_action(st: &mut DesktopState, win_id: u64, node_id: &str) {
                     .map(|x| x.value.clone())
                     .unwrap_or_default();
                 win.status_line = format!("Search loaded: {}", query);
-                win.log_lines.insert(0, format!(">> Query result: {}", query));
+                win.push_log_front(format!(">> Query result: {}", query));
                 win.scroll_offset = 0;
             }
             _ => {

@@ -241,11 +241,13 @@ impl Rect {
         let x1 = self.right().min(other.right());
         let y1 = self.bottom().min(other.bottom());
         if x1 > x0 && y1 > y0 {
+            let w = (x1 - x0).min(i32::MAX as i64) as i32;
+            let h = (y1 - y0).min(i32::MAX as i64) as i32;
             Some(Rect {
-                x: x0 as i32,
-                y: y0 as i32,
-                w: (x1 - x0) as i32,
-                h: (y1 - y0) as i32,
+                x: x0.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                y: y0.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                w,
+                h,
             })
         } else {
             None
@@ -259,11 +261,11 @@ impl Rect {
 
     /// Computes Intersection-over-Union (IoU) in `[0.0, 1.0]`.
     pub fn iou(&self, other: &Rect) -> f64 {
-        let inter_area = self.intersection(other).map_or(0, |r| r.area());
+        let inter_area = self.intersection(other).map_or(0i128, |r| r.area() as i128);
         if inter_area == 0 {
             return 0.0;
         }
-        let union_area = self.area() + other.area() - inter_area;
+        let union_area = (self.area() as i128) + (other.area() as i128) - inter_area;
         if union_area <= 0 {
             0.0
         } else {
@@ -842,8 +844,31 @@ impl FrameRgba {
         })
     }
 
-    /// Computes checked byte size `width * height * 4`.
+    /// Maximum width or height permitted for a single frame (matches C11 `TALON_MAX_IMAGE_DIM`).
+    pub const MAX_DIM: u32 = 16_384;
+    /// Maximum total pixel count permitted for a single frame (64M pixels = 256 MiB RGBA).
+    pub const MAX_PIXELS: u64 = 67_108_864;
+
+    /// Computes checked byte size `width * height * 4`, enforcing [`Self::MAX_DIM`] and [`Self::MAX_PIXELS`].
     pub fn expected_byte_len(width: u32, height: u32) -> Result<usize, TalonError> {
+        if width > Self::MAX_DIM || height > Self::MAX_DIM {
+            return Err(TalonError::InvalidArgument(format!(
+                "frame dimensions {}x{} exceed maximum side length {}",
+                width,
+                height,
+                Self::MAX_DIM
+            )));
+        }
+        let pixels = (width as u64).saturating_mul(height as u64);
+        if pixels > Self::MAX_PIXELS {
+            return Err(TalonError::InvalidArgument(format!(
+                "frame pixel count {} ({}x{}) exceeds maximum {}",
+                pixels,
+                width,
+                height,
+                Self::MAX_PIXELS
+            )));
+        }
         (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4))
@@ -855,7 +880,7 @@ impl FrameRgba {
             })
     }
 
-    /// Validates that `self.data.len() == self.width * self.height * 4`.
+    /// Validates that `self.data.len() == self.width * self.height * 4` and within dimension caps.
     pub fn validate(&self) -> Result<(), TalonError> {
         let expected = Self::expected_byte_len(self.width, self.height)?;
         if self.data.len() != expected {
@@ -875,16 +900,12 @@ impl FrameRgba {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        if idx + 4 > self.data.len() {
-            return None;
-        }
-        Some([
-            self.data[idx],
-            self.data[idx + 1],
-            self.data[idx + 2],
-            self.data[idx + 3],
-        ])
+        let idx = (y as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(x as usize)?
+            .checked_mul(4)?;
+        let slice = self.data.get(idx..idx.checked_add(4)?)?;
+        Some([slice[0], slice[1], slice[2], slice[3]])
     }
 
     /// Sets the `[R, G, B, A]` pixel at `(x, y)`. Returns `false` if out of bounds.
@@ -892,12 +913,22 @@ impl FrameRgba {
         if x >= self.width || y >= self.height {
             return false;
         }
-        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        if idx + 4 > self.data.len() {
+        let Some(idx) = (y as usize)
+            .checked_mul(self.width as usize)
+            .and_then(|v| v.checked_add(x as usize))
+            .and_then(|v| v.checked_mul(4))
+        else {
             return false;
+        };
+        let Some(end) = idx.checked_add(4) else {
+            return false;
+        };
+        if let Some(dst) = self.data.get_mut(idx..end) {
+            dst.copy_from_slice(&rgba);
+            true
+        } else {
+            false
         }
-        self.data[idx..idx + 4].copy_from_slice(&rgba);
-        true
     }
 
     /// Fills a rectangle (clamped to frame bounds) with an RGBA color.
@@ -926,7 +957,12 @@ impl FrameRgba {
                 "crop rectangle must have positive width and height".to_string(),
             ));
         }
-        let frame_rect = Rect::new(0, 0, self.width as i32, self.height as i32);
+        let frame_rect = Rect::new(
+            0,
+            0,
+            i32::try_from(self.width).unwrap_or(i32::MAX),
+            i32::try_from(self.height).unwrap_or(i32::MAX),
+        );
         let inter = frame_rect.intersection(&rect).ok_or_else(|| {
             TalonError::InvalidArgument(format!(
                 "crop rectangle ({},{},{}x{}) does not intersect frame {}x{}",
@@ -972,7 +1008,16 @@ impl FrameRgba {
         let height = req_u32(v, "height")?;
         let b64 = req_str(v, "data_b64")?;
         let data = base64_decode(b64)?;
-        Self::new(width, height, data)
+        let frame = Self::new(width, height, data)?;
+        if let Some(expected_sha) = v.get_str("sha256") {
+            let actual = frame.sha256_hex();
+            if !crate::crypto::ct_eq(actual.as_bytes(), expected_sha.as_bytes()) {
+                return Err(TalonError::InvalidArgument(
+                    "FrameRgba sha256 digest does not match decoded pixel buffer".to_string(),
+                ));
+            }
+        }
+        Ok(frame)
     }
 }
 

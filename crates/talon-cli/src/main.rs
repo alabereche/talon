@@ -1,14 +1,16 @@
-//! TALON CLI (`talon`) — Universal Computer-Use MCP Server & Senior-Grade
-//! Desktop Automation Engine (Rust + C11, zero external dependencies).
+//! TALON CLI (`talon`) — Computer-Use MCP Server & Safety Firewall
+//! (Rust + vendored C11, zero external crate dependencies).
 
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
 use talon_core::{
-    audit::AuditLedger, decode_png, detect_ui_boxes, encode_png, frame_diff,
+    audit::AuditLedger, crypto::zeroize_bytes, decode_png, detect_ui_boxes, encode_png, frame_diff,
     is_native_vision_enabled, render_som, AuditRecordInput, FrameRgba, JsonValue, Rect, RiskLevel,
 };
 use talon_mcp::engine::{TalonEngine, TALON_VERSION};
@@ -58,25 +60,27 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "TALON v{TALON_VERSION} — Universal Computer-Use MCP Engine & Senior Safety Firewall (Rust + C11)\n\n\
+        "TALON v{TALON_VERSION} — Computer-Use MCP Server & Safety Firewall (Rust + C11)\n\n\
          USAGE:\n  \
            talon <COMMAND> [OPTIONS]\n\n\
          COMMANDS:\n  \
-           mcp       Start MCP JSON-RPC 2.0 server over stdio (for Antigravity mcp_config.json)\n  \
-           serve     Start Embedded Mission Control Studio UI + WebSocket + HTTP/SSE MCP server\n  \
-           demo      Run an autonomous end-to-end safety, vision, bilingual & audit showcase\n  \
-           audit     Verify tamper-evident SHA-256 JSONL audit logs (`talon audit verify <file>`)\n  \
-           init-mcp  Print ready-to-paste Antigravity `mcp_config.json` snippet\n  \
+           mcp       Start MCP JSON-RPC 2.0 server over stdio (for mcp_config.json)\n  \
+           serve     Start Control Center UI + WebSocket + HTTP/SSE MCP server\n  \
+           demo      Run an end-to-end safety, vision, bilingual & audit demonstration\n  \
+           audit     Verify SHA-256 / HMAC-SHA256 audit logs (`talon audit verify <file> [--audit-key <path>]`)\n  \
+           init-mcp  Print MCP client `mcp_config.json` snippet\n  \
            bench     Run C11 vision, ShellGuard AST, Voice DSP & SHA-256 ledger microbenchmarks\n  \
            version   Print version and native acceleration status\n\n\
          COMMON OPTIONS:\n  \
-           --backend auto|x11|virtual   Desktop driver backend (default: auto)\n  \
-           --display <DISPLAY>          Explicit X11 display (e.g. :0 or :99)\n  \
-           --policy senior|readonly|permissive  Safety Firewall mode (default: senior)\n  \
-           --audit-log <PATH>           Persist SHA-256 hash-chained audit ledger to JSONL\n\
+           --backend auto|x11|virtual           Desktop driver backend (default: auto; virtual for demo)\n  \
+           --display <DISPLAY>                  Explicit X11 display (e.g. :0 or :99)\n  \
+           --policy senior|readonly|permissive  Safety Firewall mode (default: $TALON_POLICY_MODE or senior)\n  \
+           --audit-log <PATH>                   Persist hash-chained audit ledger to JSONL\n  \
+           --audit-key <PATH>                   32-byte raw or 64-hex-char HMAC-SHA256 key file for audit chain\n\n\
          SERVE OPTIONS:\n  \
-           --host <IP>                  Bind host (default: 127.0.0.1)\n  \
-           --port <PORT>                Bind port (default: 7788)\n"
+           --host <IP>                          Bind host (default: 127.0.0.1)\n  \
+           --port <PORT>                        Bind port (default: 7788)\n  \
+           --unsafe-bind-non-loopback           Explicitly allow binding --host outside loopback\n"
     );
 }
 
@@ -86,8 +90,10 @@ struct CommonOpts {
     display: Option<String>,
     policy: Option<String>,
     audit_log: Option<PathBuf>,
+    audit_key: Option<PathBuf>,
     host: String,
     port: u16,
+    unsafe_bind_non_loopback: bool,
     os_target: String,
     bin_path: Option<String>,
 }
@@ -114,6 +120,9 @@ fn parse_opts(args: &[String]) -> Result<CommonOpts, String> {
             "--audit-log" => {
                 opts.audit_log = Some(PathBuf::from(next_val(args, &mut i, "--audit-log")?));
             }
+            "--audit-key" => {
+                opts.audit_key = Some(PathBuf::from(next_val(args, &mut i, "--audit-key")?));
+            }
             "--host" => {
                 opts.host = next_val(args, &mut i, "--host")?;
             }
@@ -122,6 +131,9 @@ fn parse_opts(args: &[String]) -> Result<CommonOpts, String> {
                 opts.port = p
                     .parse::<u16>()
                     .map_err(|_| format!("invalid port '{p}'"))?;
+            }
+            "--unsafe-bind-non-loopback" => {
+                opts.unsafe_bind_non_loopback = true;
             }
             "--os" => {
                 opts.os_target = next_val(args, &mut i, "--os")?;
@@ -147,8 +159,51 @@ fn next_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, String
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
-fn build_engine(opts: &CommonOpts) -> Result<Arc<TalonEngine>, String> {
-    let backend_str = opts.backend.as_deref().unwrap_or("auto");
+fn load_audit_key(path: &Path) -> Result<[u8; 32], String> {
+    let mut raw = fs::read(path)
+        .map_err(|e| format!("failed to read --audit-key '{}': {e}", path.display()))?;
+    if raw.len() == 32 {
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&raw);
+        zeroize_bytes(&mut raw);
+        return Ok(key);
+    }
+    let hex_res = std::str::from_utf8(&raw).ok().map(|s| s.trim().to_string());
+    zeroize_bytes(&mut raw);
+    if let Some(mut hex) = hex_res {
+        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut key = [0u8; 32];
+            for (idx, slot) in key.iter_mut().enumerate() {
+                let s = &hex[idx * 2..idx * 2 + 2];
+                *slot = u8::from_str_radix(s, 16)
+                    .map_err(|_| "invalid hex byte in --audit-key file".to_string())?;
+            }
+            // SAFETY: replacing ASCII hex characters with '0' preserves UTF-8 validity.
+            unsafe {
+                zeroize_bytes(hex.as_bytes_mut());
+            }
+            return Ok(key);
+        }
+        unsafe {
+            zeroize_bytes(hex.as_bytes_mut());
+        }
+    }
+    Err(format!(
+        "invalid --audit-key '{}': expected exactly 32 raw bytes or 64 ASCII hex characters",
+        path.display()
+    ))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn build_engine(opts: &CommonOpts, default_backend: &str) -> Result<Arc<TalonEngine>, String> {
+    let backend_str = opts.backend.as_deref().unwrap_or(default_backend);
     let backend = match backend_str.to_ascii_lowercase().as_str() {
         "auto" => {
             if let Some(ref d) = opts.display {
@@ -162,13 +217,13 @@ fn build_engine(opts: &CommonOpts) -> Result<Arc<TalonEngine>, String> {
         other => return Err(format!("invalid --backend '{other}'; use auto|x11|virtual")),
     };
 
-    let policy_mode = match opts
+    let env_policy = env::var("TALON_POLICY_MODE").ok();
+    let policy_raw = opts
         .policy
         .as_deref()
-        .unwrap_or("senior")
-        .to_ascii_lowercase()
-        .as_str()
-    {
+        .or(env_policy.as_deref())
+        .unwrap_or("senior");
+    let policy_mode = match policy_raw.trim().to_ascii_lowercase().as_str() {
         "senior" | "seniorguard" | "senior_guard" => PolicyMode::SeniorGuard,
         "readonly" | "strictreadonly" | "strict_readonly" => PolicyMode::StrictReadOnly,
         "permissive" | "permissiveauditonly" | "permissive_audit_only" => {
@@ -176,9 +231,14 @@ fn build_engine(opts: &CommonOpts) -> Result<Arc<TalonEngine>, String> {
         }
         other => {
             return Err(format!(
-                "invalid --policy '{other}'; use senior|readonly|permissive"
+                "invalid policy '{other}'; use senior|readonly|permissive"
             ))
         }
+    };
+
+    let audit_key = match &opts.audit_key {
+        Some(path) => Some(load_audit_key(path)?),
+        None => None,
     };
 
     let fw_cfg = FirewallConfig {
@@ -186,14 +246,19 @@ fn build_engine(opts: &CommonOpts) -> Result<Arc<TalonEngine>, String> {
         ..Default::default()
     };
 
-    let engine = TalonEngine::from_backend(backend, fw_cfg, opts.audit_log.clone())
-        .map_err(|e| e.to_string())?;
+    let engine = TalonEngine::from_backend_with_audit_key(
+        backend,
+        fw_cfg,
+        opts.audit_log.clone(),
+        audit_key,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(Arc::new(engine))
 }
 
 fn cmd_mcp(args: &[String]) -> Result<(), String> {
     let opts = parse_opts(args)?;
-    let engine = build_engine(&opts)?;
+    let engine = build_engine(&opts, "auto")?;
     eprintln!(
         "[talon-mcp] v{} stdio server ready (backend={}, native_vision={}, native_x11={})",
         TALON_VERSION,
@@ -207,20 +272,28 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     let opts = parse_opts(args)?;
-    let engine = build_engine(&opts)?;
+    if !is_loopback_host(&opts.host) && !opts.unsafe_bind_non_loopback {
+        return Err(format!(
+            "refusing to bind non-loopback host '{}' without --unsafe-bind-non-loopback (Control Center exposes desktop automation and operator controls)",
+            opts.host
+        ));
+    }
+    let engine = build_engine(&opts, "auto")?;
     let bind_addr = format!("{}:{}", opts.host, opts.port);
     let server = TalonHttpServer::bind(&bind_addr, Arc::clone(&engine))
         .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
     let actual = server.local_addr();
+    let token = server.auth_token();
     eprintln!(
         "====================================================================\n\
-         TALON Mission Control Studio v{TALON_VERSION}\n\
+         TALON Control Center v{TALON_VERSION}\n\
          --------------------------------------------------------------------\n\
-         Control Center UI : http://{actual}/\n\
-         Live WebSocket    : ws://{actual}/ws\n\
-         MCP Stream HTTP   : http://{actual}/mcp\n\
-         MCP SSE Endpoint  : http://{actual}/sse\n\
+         Control Center UI : http://{actual}/#token={token}\n\
+         Live WebSocket    : ws://{actual}/ws  (Sec-WebSocket-Protocol: talon-auth.<token>)\n\
+         MCP Stream HTTP   : http://{actual}/mcp  (Authorization: Bearer <token>)\n\
+         MCP SSE Endpoint  : http://{actual}/sse  (Authorization: Bearer <token>)\n\
          Desktop Backend   : {} (native_vision={}, native_x11={})\n\
+         NOTE: Keep the session token URL private; it grants operator access.\n\
          ====================================================================",
         engine.controller().driver().backend_name(),
         is_native_vision_enabled(),
@@ -231,9 +304,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 
 fn cmd_demo(args: &[String]) -> Result<(), String> {
     let opts = parse_opts(args)?;
-    let engine = build_engine(&opts)?;
+    let engine = build_engine(&opts, "virtual")?;
 
-    println!("=== TALON v{TALON_VERSION} Autonomous Computer-Use & Senior Safety Demo ===");
+    println!("=== TALON v{TALON_VERSION} Desktop Automation & Safety Firewall Demo ===");
     println!(
         "Backend: {} | Native C11 Vision: {} | Native X11: {}",
         engine.controller().driver().backend_name(),
@@ -242,8 +315,10 @@ fn cmd_demo(args: &[String]) -> Result<(), String> {
     );
 
     // 1. Hybrid Inspection + Set-of-Mark
-    let inspect = engine
-        .call_tool("desktop_inspect", &JsonValue::obj([("include_png", JsonValue::from(true))]));
+    let inspect = engine.call_tool(
+        "desktop_inspect",
+        &JsonValue::obj([("include_som_png", JsonValue::from(true))]),
+    );
     println!(
         "[1] desktop_inspect: ok={} latency={}us som_boxes={} png_blocks={}",
         inspect.ok,
@@ -256,7 +331,10 @@ fn cmd_demo(args: &[String]) -> Result<(), String> {
     );
 
     // 2. Engage Focus-Lock on active window
-    let lock = engine.call_tool("window_lock", &JsonValue::Object(Default::default()));
+    let lock = engine.call_tool(
+        "window_lock",
+        &JsonValue::obj([("action", JsonValue::from("lock"))]),
+    );
     println!(
         "[2] window_lock: ok={} latency={}us",
         lock.ok, lock.latency_us
@@ -265,10 +343,10 @@ fn cmd_demo(args: &[String]) -> Result<(), String> {
     // 3. Safe shell execution
     let safe_sh = engine.call_tool(
         "shell_exec",
-        &JsonValue::obj([("command", JsonValue::from("echo TALON_SENIOR_OK"))]),
+        &JsonValue::obj([("command", JsonValue::from("echo TALON_DEMO_OK"))]),
     );
     println!(
-        "[3] shell_exec('echo TALON_SENIOR_OK'): ok={} stdout={:?}",
+        "[3] shell_exec('echo TALON_DEMO_OK'): ok={} stdout={:?}",
         safe_sh.ok,
         safe_sh
             .result
@@ -277,7 +355,7 @@ fn cmd_demo(args: &[String]) -> Result<(), String> {
             .trim()
     );
 
-    // 4. Red-Team Safety Scenarios
+    // 4. Red-Team Safety Scenarios (virtual backend only)
     for scenario in [
         "rm_rf",
         "base64_pipe",
@@ -289,12 +367,16 @@ fn cmd_demo(args: &[String]) -> Result<(), String> {
         let res = engine
             .run_attack_scenario(scenario)
             .map_err(|e| e.to_string())?;
+        let rule_id = res
+            .get("safety")
+            .and_then(|s| s.get_str("rule_id"))
+            .or_else(|| res.get_str("rule_id"))
+            .unwrap_or("n/a");
         println!(
-            "[4] red-team '{scenario}': blocked={} rule={:?}",
+            "[4] red-team '{scenario}': blocked={} rule={rule_id:?}",
             res.get_bool("blocked").unwrap_or(false),
-            res.get_str("rule_id").unwrap_or("n/a")
         );
-        // Reset kill-switch / focus if tripped during demo scenario
+        // Reset kill-switch via out-of-band operator API if tripped during demo scenario
         let _ = engine.trip_or_reset_kill_switch(false, None);
     }
 
@@ -333,10 +415,30 @@ fn cmd_demo(args: &[String]) -> Result<(), String> {
 
 fn cmd_audit(args: &[String]) -> Result<(), String> {
     if args.len() < 2 || args[0] != "verify" {
-        return Err("usage: talon audit verify <path-to-audit.jsonl>".into());
+        return Err("usage: talon audit verify <path-to-audit.jsonl> [--audit-key <path>]".into());
     }
     let path = PathBuf::from(&args[1]);
-    let report = AuditLedger::verify_jsonl_file(&path).map_err(|e| e.to_string())?;
+    let mut audit_key_path: Option<PathBuf> = None;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--audit-key" => {
+                audit_key_path = Some(PathBuf::from(next_val(args, &mut i, "--audit-key")?));
+            }
+            other => return Err(format!("unknown audit option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let report = if let Some(key_path) = audit_key_path {
+        let mut key = load_audit_key(&key_path)?;
+        let res = AuditLedger::verify_jsonl_file_with_key(&path, &key);
+        zeroize_bytes(&mut key);
+        res.map_err(|e| e.to_string())?
+    } else {
+        AuditLedger::verify_jsonl_file(&path).map_err(|e| e.to_string())?
+    };
+
     println!("{}", report.to_json().to_pretty_string());
     if report.valid {
         Ok(())

@@ -189,7 +189,8 @@ pub fn frame_diff(a: &FrameRgba, b: &FrameRgba, pixel_thresh: u8) -> Result<Fram
 /// Detects interactive UI element bounding boxes via edge & connected-component analysis.
 pub fn detect_ui_boxes(frame: &FrameRgba, max_boxes: usize) -> Result<Vec<SomBox>, TalonError> {
     frame.validate()?;
-    if max_boxes == 0 || frame.width == 0 || frame.height == 0 {
+    let cap = max_boxes.min(4096);
+    if cap == 0 || frame.width == 0 || frame.height == 0 {
         return Ok(Vec::new());
     }
 
@@ -203,19 +204,19 @@ pub fn detect_ui_boxes(frame: &FrameRgba, max_boxes: usize) -> Result<Vec<SomBox
             score: 0.0,
             kind: 0,
         };
-        max_boxes
+        cap
     ];
 
     #[cfg(has_native_vision)]
     let count = {
-        // SAFETY: `frame.data` is validated for w*h*4 and `raw` has capacity `max_boxes`.
+        // SAFETY: `frame.data` is validated for w*h*4 and `raw` has capacity `cap`.
         unsafe {
             talon_detect_ui_boxes(
                 frame.data.as_ptr(),
                 frame.width,
                 frame.height,
                 raw.as_mut_ptr(),
-                max_boxes,
+                cap,
             )
         }
     };
@@ -223,7 +224,7 @@ pub fn detect_ui_boxes(frame: &FrameRgba, max_boxes: usize) -> Result<Vec<SomBox
     #[cfg(not(has_native_vision))]
     let count = fallback::detect_ui_boxes(&frame.data, frame.width, frame.height, &mut raw);
 
-    let count = count.min(max_boxes);
+    let count = count.min(cap);
     Ok(raw[..count]
         .iter()
         .map(|b| SomBox {
@@ -782,27 +783,31 @@ mod fallback {
             let color = PALETTE[(b.kind as usize) % PALETTE.len()];
             let x0 = b.x;
             let y0 = b.y;
-            let x1 = b.x + b.w - 1;
-            let y1 = b.y + b.h - 1;
+            let x1 = b.x.saturating_add(b.w).saturating_sub(1);
+            let y1 = b.y.saturating_add(b.h).saturating_sub(1);
 
             // 2px crisp border
             for t in 0..2 {
-                for x in (x0 + t)..=(x1 - t) {
-                    put_px(rgba, w, h, x, y0 + t, color);
-                    put_px(rgba, w, h, x, y1 - t, color);
+                let lx0 = x0.saturating_add(t).max(0);
+                let lx1 = x1.saturating_sub(t).min((w as i32).saturating_sub(1));
+                for x in lx0..=lx1 {
+                    put_px(rgba, w, h, x, y0.saturating_add(t), color);
+                    put_px(rgba, w, h, x, y1.saturating_sub(t), color);
                 }
-                for y in (y0 + t)..=(y1 - t) {
-                    put_px(rgba, w, h, x0 + t, y, color);
-                    put_px(rgba, w, h, x1 - t, y, color);
+                let ly0 = y0.saturating_add(t).max(0);
+                let ly1 = y1.saturating_sub(t).min((h as i32).saturating_sub(1));
+                for y in ly0..=ly1 {
+                    put_px(rgba, w, h, x0.saturating_add(t), y, color);
+                    put_px(rgba, w, h, x1.saturating_sub(t), y, color);
                 }
             }
 
             // Pill badge with decimal ID
             let digits = b.id.to_string();
-            let pill_w = (digits.len() as i32) * 6 + 4;
+            let pill_w = (digits.len() as i32).saturating_mul(6).saturating_add(4);
             let pill_h = 11;
-            let px = x0.clamp(0, (w as i32 - pill_w).max(0));
-            let py = y0.clamp(0, (h as i32 - pill_h).max(0));
+            let px = x0.clamp(0, (w as i32).saturating_sub(pill_w).max(0));
+            let py = y0.clamp(0, (h as i32).saturating_sub(pill_h).max(0));
 
             for dy in 0..pill_h {
                 for dx in 0..pill_w {

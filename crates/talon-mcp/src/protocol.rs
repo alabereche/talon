@@ -1,5 +1,5 @@
-//! Full MCP JSON-RPC 2.0 Protocol Handler supporting protocol versions
-//! `"2024-11-05"` and `"2025-03-26"`, all 22 TALON tools, live `talon://` resources,
+//! MCP JSON-RPC 2.0 Protocol Handler supporting protocol versions
+//! `"2024-11-05"` and `"2025-03-26"`, all 25 TALON tools, live `talon://` resources,
 //! and the `senior_desktop_operator` workflow prompt.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,7 +84,7 @@ impl McpServer {
             }
         };
 
-        if let JsonValue::Array(items) = parsed {
+        if let JsonValue::Array(ref items) = parsed {
             if items.is_empty() {
                 let err = jsonrpc_error(
                     JsonValue::Null,
@@ -95,7 +95,7 @@ impl McpServer {
                 return Some(err.to_compact_string());
             }
             let mut responses = Vec::new();
-            for item in &items {
+            for item in items {
                 if let Some(resp) = self.handle_value(item) {
                     responses.push(resp);
                 }
@@ -346,7 +346,7 @@ impl McpServer {
             (
                 "instructions",
                 JsonValue::from(
-                    "TALON Senior Engineer Computer-Use MCP Server (26 tools): (1) Prefer click_element(query) and wait_for_element(query, click_when_found=true) over coordinate guessing, batch multi-step click/type/hotkey workflows (including whole tables/forms, up to 128 steps) in a single action_sequence call, and use keyboard_type(press_enter=true / press_tab=true) or TSV paste to minimize tool-call overhead. (2) Use window_close for graceful window closing and app_launch for apps or direct safe URLs. (3) Honor authentic GUI execution — when asked to draw, browse, click, or type inside an app, perform real mouse/keyboard actions instead of substituting hidden scripts unless explicitly requested. (4) NEVER claim a task is complete until you verify every requested sub-goal via screen_capture, window_list, or wait_for_element; report any unfinished step honestly. (5) Proactively handle benign UX friction (Skip Ad / تخطي, dismiss 'Restore pages?' / 'Not now' / 'لا شكراً') while strictly honoring Focus-Lock, Human Takeover Kill-Switch, and Safety Firewall HMAC confirmations. Read resource `talon://operator/playbook` for the complete operator discipline.",
+                    "TALON Computer-Use MCP Server (25 tools): (1) Prefer click_element(query) and wait_for_element(query, click_when_found=true) over coordinate guessing, batch multi-step click/type/hotkey workflows (up to 128 steps) in a single action_sequence call, and use keyboard_type(press_enter=true / press_tab=true) or TSV paste to reduce round-trips. (2) Use window_close for graceful window closing and app_launch for apps or direct http(s)/mailto URLs. (3) Perform real mouse/keyboard actions when asked to interact with a desktop application instead of substituting hidden scripts unless explicitly requested. (4) Verify requested outcomes via screen_capture, window_list, or wait_for_element before reporting completion. (5) Strictly honor Focus-Lock, Human Takeover Kill-Switch (reset is operator-only via Control Center), and Safety Firewall HMAC confirmations (approved out-of-band by the human operator in the Control Center). Read resource `talon://operator/playbook` for operator rules.",
                 ),
             ),
         ]))
@@ -421,7 +421,8 @@ impl McpServer {
                 .inspect_json(false, None)
                 .map_err(|e| (JSONRPC_INTERNAL_ERROR, e.to_string()))?,
             "talon://safety/status" => {
-                let mut status = self.engine.firewall().status_json();
+                // Redacted status: never expose raw HMAC confirmation tokens to MCP clients.
+                let mut status = self.engine.firewall().status_json_redacted();
                 let mode = self.engine.firewall().policy_mode();
                 status.insert("policy_mode", JsonValue::from(policy_mode_pascal(mode)));
                 status.insert("policy_mode_id", JsonValue::from(mode.as_str()));
@@ -473,7 +474,7 @@ impl McpServer {
             .unwrap_or("bilingual (English + Arabic)");
 
         let text = format!(
-            "You are operating TALON as a Senior Engineer Desktop Operator ({language}).\n\
+            "You are operating TALON as a Desktop Automation Operator ({language}).\n\
              \n\
              {OPERATOR_PLAYBOOK_MD}\n\
              \n\
@@ -484,7 +485,7 @@ impl McpServer {
             (
                 "description",
                 JsonValue::from(
-                    "Senior Engineer workflow prompt teaching safe Focus-Lock, desktop_inspect, wait_screen_stable, HMAC confirmation, and audit_verify discipline.",
+                    "Desktop automation workflow prompt enforcing Focus-Lock, desktop_inspect, wait_screen_stable, out-of-band HMAC confirmation discipline, and audit_verify.",
                 ),
             ),
             (
@@ -526,10 +527,10 @@ fn resource_definitions_json() -> Vec<JsonValue> {
         ]),
         JsonValue::obj([
             ("uri", JsonValue::from("talon://safety/status")),
-            ("name", JsonValue::from("Senior Safety Firewall Status")),
+            ("name", JsonValue::from("Safety Firewall Status")),
             (
                 "description",
-                JsonValue::from("Live policy mode, Focus-Lock state, Kill-Switch state, pending HMAC confirmations, and recent safety events."),
+                JsonValue::from("Live policy mode, Focus-Lock state, Kill-Switch state, redacted pending HMAC confirmations, and recent safety events."),
             ),
             ("mimeType", JsonValue::from("application/json")),
         ]),
@@ -544,52 +545,53 @@ fn resource_definitions_json() -> Vec<JsonValue> {
         ]),
         JsonValue::obj([
             ("uri", JsonValue::from("talon://operator/playbook")),
-            ("name", JsonValue::from("TALON Senior Desktop Operator Playbook")),
+            ("name", JsonValue::from("TALON Desktop Operator Playbook")),
             (
                 "description",
-                JsonValue::from("Universal production rules for zero-hallucination verification, authentic GUI execution, fast UIA targeting, benign UX handling, and 5-layer safety discipline."),
+                JsonValue::from("Operational rules for result verification, direct GUI execution, UIA targeting, and 5-layer safety discipline."),
             ),
             ("mimeType", JsonValue::from("text/markdown")),
         ]),
     ]
 }
 
-/// Universal, client-agnostic Senior Desktop Operator Playbook compiled directly into TALON.
+/// Client-agnostic Desktop Operator Playbook compiled into TALON.
 pub const OPERATOR_PLAYBOOK_MD: &str = "\
-# TALON Senior Desktop Operator Playbook
+# TALON Desktop Operator Playbook
 
-1. **ZERO-HALLUCINATION VERIFICATION (MANDATORY)**:
-   - NEVER claim a task or sub-step is complete until you verify the live result via `screen_capture`, `window_list`, or `wait_for_element`.
-   - Complete EVERY part of a multi-step request before replying. If any part could not be completed, state that honestly and specifically.
+1. **RESULT VERIFICATION**:
+   - Do not claim a task or sub-step is complete until you verify the live result via `screen_capture`, `window_list`, or `wait_for_element`.
+   - Complete every part of a multi-step request before replying. If any part could not be completed, report it specifically.
 
-2. **AUTHENTIC GUI EXECUTION (NO HIDDEN WORKAROUNDS)**:
-   - When the user asks to perform an action inside a desktop application (e.g. drawing in Paint, clicking/typing in a browser, adjusting volume, switching tabs), execute it genuinely using TALON's mouse and keyboard tools.
-   - Do NOT substitute hidden scripts or generated files unless the user explicitly asks for a scripted/programmatic approach.
+2. **DIRECT GUI EXECUTION**:
+   - When asked to perform an action inside a desktop application (e.g. drawing in Paint, clicking/typing in a browser, switching tabs), execute it via TALON's mouse and keyboard tools.
+   - Do not substitute hidden scripts or generated files unless the user explicitly asks for a scripted approach.
 
-3. **FAST ZERO-SCREENSHOT TARGETING & BATCHING**:
-   - Prefer `click_element(query)` and `wait_for_element(query, click_when_found=true)` (backed by native OS Accessibility / Windows UI Automation) over guessing coordinates from scaled screenshots.
-   - Use `action_sequence` (up to 128 steps) to batch purely local sequences (focus + click + type + navigate, or entire tables/forms) into a single round-trip, and use `keyboard_type(press_enter=true)` / `keyboard_type(press_tab=true)` or TSV multi-cell text (`\\t` / `\\n`) to avoid dozens of single-cell tool calls.
-   - Use `window_close(window_id)` to close windows gracefully (WM_CLOSE) and `app_launch` to launch apps (Windows App Paths resolved automatically) or open `https://` URLs directly without `cmd.exe`.
-   - After network navigation or app launch, wait for actual readiness (`wait_for_element` or `wait_screen_stable(window_id=...)`) rather than blind short sleeps.
+3. **TARGETING & BATCHING**:
+   - Prefer `click_element(query)` and `wait_for_element(query, click_when_found=true)` (backed by OS Accessibility / Windows UI Automation) over guessing coordinates from scaled screenshots.
+   - Use `action_sequence` (up to 128 steps) to batch local sequences (focus + click + type + navigate) into a single round-trip, and use `keyboard_type(press_enter=true)` / `keyboard_type(press_tab=true)` or TSV multi-cell text (`\\t` / `\\n`).
+   - Use `window_close(window_id)` to close windows gracefully (WM_CLOSE) and `app_launch` to launch apps or open `http://`, `https://`, or `mailto:` URLs directly.
+   - After navigation or app launch, wait for actual readiness (`wait_for_element` or `wait_screen_stable(window_id=...)`) rather than fixed sleeps.
 
 4. **BROWSER PROFILES & MULTI-WINDOW AWARENESS**:
-   - When the user asks to open a named browser account/profile (e.g. Chrome profile), launch Chrome (`--new-window`) and inspect its profile picker window rather than assuming it is a Desktop shortcut.
+   - When asked to open a named browser profile, launch the browser (`--new-window`) and inspect its profile picker window rather than assuming a Desktop shortcut exists.
 
-5. **INTUITIVE BENIGN HUMAN UX**:
-   - Proactively resolve obvious, non-dangerous friction blocking the user's goal: click `Skip` / `Skip Ad` / `تخطي` / `تخطي الإعلان` when an ad interrupts requested media, or dismiss harmless `Restore pages?`, `Not now`, `لا شكراً`, or `What's new` popups.
-   - NEVER auto-approve payments, installs, downloads, account/security changes, or destructive confirmations.
+5. **BENIGN UX HANDLING**:
+   - Dismiss obvious non-dangerous friction blocking the goal (such as `Skip Ad` / `تخطي` or harmless `Not now` / `لا شكراً` popups).
+   - Never auto-approve payments, installs, downloads, account/security changes, or destructive confirmations.
 
-6. **5-LAYER SENIOR SAFETY DISCIPLINE**:
+6. **5-LAYER SAFETY DISCIPLINE**:
    - Engage `window_lock` (`action: \"lock\"`) on the target window before mutating UI actions, and release it (`action: \"unlock\"`) when finished.
-   - Honor `requires_confirmation: true` HMAC tokens via `safety_confirm` and halt immediately if the Human Takeover Kill-Switch trips.
-   - Conclude critical workflows with `audit_verify` to confirm an unbroken SHA-256 hash chain.";
+   - When a tool returns `requires_confirmation: true`, pause and ask the human operator to review and approve the pending request in the authenticated TALON Control Center, then retry with the approved token.
+   - Halt immediately if the Human Takeover Kill-Switch trips (only the human operator can reset it via the Control Center).
+   - Use `audit_verify` to verify the SHA-256 hash-chained audit ledger.";
 
 fn prompt_definitions_json() -> Vec<JsonValue> {
     vec![JsonValue::obj([
         ("name", JsonValue::from("senior_desktop_operator")),
         (
             "description",
-            JsonValue::from("Senior Engineer desktop automation workflow enforcing desktop_inspect, Focus-Lock, wait_screen_stable, HMAC confirmation discipline, and audit_verify."),
+            JsonValue::from("Desktop automation workflow enforcing desktop_inspect, Focus-Lock, wait_screen_stable, out-of-band HMAC confirmation discipline, and audit_verify."),
         ),
         (
             "arguments",
@@ -618,7 +620,7 @@ fn prompt_definitions_json() -> Vec<JsonValue> {
 fn is_valid_jsonrpc_id(v: &JsonValue) -> bool {
     matches!(
         v,
-        JsonValue::Null | JsonValue::Int(_) | JsonValue::Float(_) | JsonValue::String(_)
+        JsonValue::Null | JsonValue::Int(_) | JsonValue::Uint(_) | JsonValue::Float(_) | JsonValue::String(_)
     )
 }
 

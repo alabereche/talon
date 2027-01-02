@@ -410,9 +410,28 @@ pub fn compile_voice_command(raw_text: &str) -> VoiceCommandPlan {
         };
     }
 
-    // Priority 0: Instant vocal emergency kill-switch overrides ALL other intents.
-    if is_emergency_stop(trimmed) {
+    // Split compound clauses first, protecting typing payloads from false splits unless the
+    // token following a connector starts a recognized command clause.
+    let clauses = split_compound_clauses(trimmed);
+
+    // Priority 0: Instant vocal emergency kill-switch overrides ALL other intents,
+    // EXCEPT when a clause is explicitly typing literal text (e.g. "type stop sign").
+    let emergency_triggered = clauses.iter().any(|clause| {
+        let norm_c = normalize_text(clause);
+        let c_words: Vec<&str> = strip_edge_punct(&norm_c)
+            .split_whitespace()
+            .map(strip_edge_punct)
+            .filter(|w| !w.is_empty())
+            .collect();
+        if parse_type_command(clause, &c_words).is_some() {
+            return false;
+        }
+        is_emergency_stop(clause)
+    });
+
+    if emergency_triggered {
         let mut args = BTreeMap::new();
+        args.insert("action".to_string(), JsonArg::String("trip".to_string()));
         args.insert(
             "reason".to_string(),
             JsonArg::String("vocal_kill_switch".to_string()),
@@ -425,7 +444,7 @@ pub fn compile_voice_command(raw_text: &str) -> VoiceCommandPlan {
 
         let step = PlannedToolCall {
             step_index: 0,
-            tool: "talon_emergency_stop".to_string(),
+            tool: "kill_switch".to_string(),
             arguments: args,
             intent: VoiceIntent::EmergencyStop,
             confidence: 1.0,
@@ -442,7 +461,6 @@ pub fn compile_voice_command(raw_text: &str) -> VoiceCommandPlan {
         };
     }
 
-    let clauses = split_compound_clauses(trimmed);
     let mut steps = Vec::with_capacity(clauses.len());
     let mut conf_sum = 0.0f32;
 
@@ -466,6 +484,34 @@ pub fn compile_voice_command(raw_text: &str) -> VoiceCommandPlan {
         confidence: avg_conf,
         steps,
     }
+}
+
+/// Returns `true` if `word` can open a standalone voice command clause (used to avoid splitting
+/// literal text inside `type ...` on English `"then"` or Arabic `"ثم"`).
+fn is_command_opener(word: &str) -> bool {
+    matches!(
+        word,
+        // Emergency stop
+        "توقف" | "توقفي" | "توقفوا" | "قف" | "اوقف" | "ايقاف" | "الغاء" | "بس" | "وقف" | "ستوب"
+        | "طواري" | "الغي" | "stop" | "halt" | "abort" | "killswitch" | "freeze" | "cancel"
+        | "kill" | "emergency"
+        // Typing
+        | "اكتب" | "ادخل" | "type" | "write" | "input" | "enter"
+        // App launch
+        | "افتح" | "شغل" | "ابدا" | "open" | "launch" | "start" | "run"
+        // Click / press
+        | "اضغط" | "انقر" | "نقر" | "نقرتين" | "دبل" | "اختر" | "click" | "double"
+        | "double-click" | "doubleclick" | "tap" | "press" | "hit"
+        // Hotkeys / window / scroll / inspect / audit
+        | "انسخ" | "نسخ" | "الصق" | "لصق" | "قص" | "اقطع" | "احفظ" | "حفظ" | "تراجع" | "اعد"
+        | "اعاده" | "حدد" | "تحديد" | "ابحث" | "اغلق" | "اقفل" | "سكر" | "بدل" | "انتقل"
+        | "غير" | "انزل" | "مرر" | "اصعد" | "اطلع" | "اقرا" | "صف" | "افحص" | "شوف" | "خذ"
+        | "التقط" | "صور" | "تصوير" | "تحقق" | "فحص"
+        | "copy" | "paste" | "cut" | "save" | "undo" | "redo" | "select" | "find" | "close"
+        | "new" | "refresh" | "reload" | "switch" | "next" | "alt" | "scroll" | "page"
+        | "inspect" | "read" | "describe" | "analyze" | "screenshot" | "take" | "capture"
+        | "screen" | "snap" | "verify" | "check" | "audit"
+    )
 }
 
 /// Splits a compound utterance into ordered raw clauses on bilingual connectors:
@@ -510,24 +556,41 @@ fn split_compound_clauses(raw: &str) -> Vec<String> {
 
     let mut clauses = Vec::new();
     let mut clause_byte_start = 0usize;
+    let mut clause_first_tok = 0usize;
     let mut i = 0usize;
     while i < toks.len() {
         let connector_len = match_connector_at(&toks, i, |t| t.norm.as_str());
         if connector_len > 0 {
-            let segment = clean_clause_edges(&raw[clause_byte_start..toks[i].start]);
-            if !segment.is_empty() {
-                clauses.push(segment.to_string());
-            }
             let next_idx = i + connector_len;
-            clause_byte_start = if next_idx < toks.len() {
-                toks[next_idx].start
+            let in_type_clause = clause_first_tok < toks.len()
+                && matches!(
+                    toks[clause_first_tok].norm.as_str(),
+                    "اكتب" | "type" | "write" | "input"
+                );
+            // If we are inside a `type ...` payload, only split when the connector is followed
+            // by a recognized command opener (so "type if x then y" stays intact, while
+            // "type cargo test then press enter" still chains cleanly).
+            let should_split = if in_type_clause {
+                next_idx < toks.len() && is_command_opener(&toks[next_idx].norm)
             } else {
-                raw.len()
+                true
             };
-            i = next_idx;
-        } else {
-            i += 1;
+            if should_split {
+                let segment = clean_clause_edges(&raw[clause_byte_start..toks[i].start]);
+                if !segment.is_empty() {
+                    clauses.push(segment.to_string());
+                }
+                clause_byte_start = if next_idx < toks.len() {
+                    toks[next_idx].start
+                } else {
+                    raw.len()
+                };
+                clause_first_tok = next_idx;
+                i = next_idx;
+                continue;
+            }
         }
+        i += 1;
     }
 
     if clause_byte_start < raw.len() {
@@ -594,7 +657,7 @@ fn compile_single_clause(step_index: usize, raw_clause: &str) -> PlannedToolCall
         args.insert("text".to_string(), JsonArg::String(text.clone()));
         return PlannedToolCall {
             step_index,
-            tool: "talon_type_text".to_string(),
+            tool: "keyboard_type".to_string(),
             arguments: args,
             intent: VoiceIntent::TypeText { text: text.clone() },
             confidence: 0.96,
@@ -606,7 +669,7 @@ fn compile_single_clause(step_index: usize, raw_clause: &str) -> PlannedToolCall
     if is_verify_audit(&words) {
         return PlannedToolCall {
             step_index,
-            tool: "talon_verify_audit".to_string(),
+            tool: "audit_verify".to_string(),
             arguments: BTreeMap::new(),
             intent: VoiceIntent::VerifyAudit,
             confidence: 0.97,
@@ -616,10 +679,10 @@ fn compile_single_clause(step_index: usize, raw_clause: &str) -> PlannedToolCall
 
     if is_screenshot(&words) {
         let mut args = BTreeMap::new();
-        args.insert("annotated".to_string(), JsonArg::Bool(true));
+        args.insert("som_overlay".to_string(), JsonArg::Bool(true));
         return PlannedToolCall {
             step_index,
-            tool: "talon_screenshot".to_string(),
+            tool: "screen_capture".to_string(),
             arguments: args,
             intent: VoiceIntent::Screenshot,
             confidence: 0.97,
@@ -629,10 +692,10 @@ fn compile_single_clause(step_index: usize, raw_clause: &str) -> PlannedToolCall
 
     if is_inspect_screen(&words) {
         let mut args = BTreeMap::new();
-        args.insert("include_som".to_string(), JsonArg::Bool(true));
+        args.insert("include_som_png".to_string(), JsonArg::Bool(true));
         return PlannedToolCall {
             step_index,
-            tool: "talon_inspect_screen".to_string(),
+            tool: "desktop_inspect".to_string(),
             arguments: args,
             intent: VoiceIntent::InspectScreen,
             confidence: 0.96,
@@ -650,13 +713,9 @@ fn compile_single_clause(step_index: usize, raw_clause: &str) -> PlannedToolCall
                 JsonArg::String("F4".to_string()),
             ]),
         );
-        args.insert(
-            "action".to_string(),
-            JsonArg::String("close_window".to_string()),
-        );
         return PlannedToolCall {
             step_index,
-            tool: "talon_hotkey".to_string(),
+            tool: "keyboard_hotkey".to_string(),
             arguments: args,
             intent: VoiceIntent::CloseWindow,
             confidence: 0.96,
@@ -666,24 +725,25 @@ fn compile_single_clause(step_index: usize, raw_clause: &str) -> PlannedToolCall
 
     if let Some(target) = parse_switch_window(raw_clean, &words) {
         let mut args = BTreeMap::new();
-        if let Some(ref t) = target {
-            args.insert("target".to_string(), JsonArg::String(t.clone()));
-        } else {
-            args.insert(
-                "keys".to_string(),
-                JsonArg::Array(vec![
-                    JsonArg::String("alt".to_string()),
-                    JsonArg::String("Tab".to_string()),
-                ]),
-            );
-        }
-        let desc = match &target {
-            Some(t) => format!("Switch window to \"{t}\""),
-            None => "Switch to next window (Alt+Tab)".to_string(),
+        let (tool, desc) = match &target {
+            Some(t) => {
+                args.insert("title_contains".to_string(), JsonArg::String(t.clone()));
+                ("window_focus", format!("Switch window to \"{t}\""))
+            }
+            None => {
+                args.insert(
+                    "keys".to_string(),
+                    JsonArg::Array(vec![
+                        JsonArg::String("alt".to_string()),
+                        JsonArg::String("Tab".to_string()),
+                    ]),
+                );
+                ("keyboard_hotkey", "Switch to next window (Alt+Tab)".to_string())
+            }
         };
         return PlannedToolCall {
             step_index,
-            tool: "talon_switch_window".to_string(),
+            tool: tool.to_string(),
             arguments: args,
             intent: VoiceIntent::SwitchWindow { target },
             confidence: 0.95,
@@ -694,10 +754,10 @@ fn compile_single_clause(step_index: usize, raw_clause: &str) -> PlannedToolCall
     if let Some((direction, amount)) = parse_scroll(&words) {
         let mut args = BTreeMap::new();
         args.insert("direction".to_string(), JsonArg::String(direction.clone()));
-        args.insert("amount".to_string(), JsonArg::Int(amount as i64));
+        args.insert("clicks".to_string(), JsonArg::Int(amount as i64));
         return PlannedToolCall {
             step_index,
-            tool: "talon_scroll".to_string(),
+            tool: "mouse_scroll".to_string(),
             arguments: args,
             intent: VoiceIntent::Scroll {
                 direction: direction.clone(),
@@ -714,10 +774,9 @@ fn compile_single_clause(step_index: usize, raw_clause: &str) -> PlannedToolCall
             "keys".to_string(),
             JsonArg::Array(keys.iter().cloned().map(JsonArg::String).collect()),
         );
-        args.insert("action".to_string(), JsonArg::String(label.to_string()));
         return PlannedToolCall {
             step_index,
-            tool: "talon_hotkey".to_string(),
+            tool: "keyboard_hotkey".to_string(),
             arguments: args,
             intent: VoiceIntent::Hotkey { keys: keys.clone() },
             confidence: 0.97,
@@ -728,10 +787,10 @@ fn compile_single_clause(step_index: usize, raw_clause: &str) -> PlannedToolCall
     // 4. App launching (`افتح المتصفح`, `open firefox`, `launch terminal`, ...).
     if let Some(app) = parse_launch_app(&words) {
         let mut args = BTreeMap::new();
-        args.insert("app".to_string(), JsonArg::String(app.clone()));
+        args.insert("command".to_string(), JsonArg::String(app.clone()));
         return PlannedToolCall {
             step_index,
-            tool: "talon_launch_app".to_string(),
+            tool: "app_launch".to_string(),
             arguments: args,
             intent: VoiceIntent::LaunchApp { app: app.clone() },
             confidence: 0.95,
@@ -744,7 +803,7 @@ fn compile_single_clause(step_index: usize, raw_clause: &str) -> PlannedToolCall
         return step;
     }
 
-    // 6. Fallback: delegate complex free-form natural language to the Antigravity LLM agent.
+    // 6. Fallback: delegate complex free-form natural language to the calling LLM agent.
     make_delegate(step_index, raw_clean, &norm)
 }
 
@@ -762,7 +821,7 @@ fn make_delegate(step_index: usize, raw_clean: &str, norm: &str) -> PlannedToolC
     );
     PlannedToolCall {
         step_index,
-        tool: "talon_delegate_agent".to_string(),
+        tool: "delegate_to_agent".to_string(),
         arguments: args,
         intent: VoiceIntent::DelegateToAgent {
             instruction: raw_clean.to_string(),
@@ -1046,10 +1105,13 @@ fn parse_click_or_key(
         if key_slice.len() == 1 {
             if let Some(keysym) = match_keyboard_key(key_slice[0]) {
                 let mut args = BTreeMap::new();
-                args.insert("key".to_string(), JsonArg::String(keysym.to_string()));
+                args.insert(
+                    "keys".to_string(),
+                    JsonArg::Array(vec![JsonArg::String(keysym.to_string())]),
+                );
                 return Some(PlannedToolCall {
                     step_index,
-                    tool: "talon_press_key".to_string(),
+                    tool: "keyboard_hotkey".to_string(),
                     arguments: args,
                     intent: VoiceIntent::PressKey {
                         key: keysym.to_string(),
@@ -1077,7 +1139,7 @@ fn parse_click_or_key(
         args.insert("double_click".to_string(), JsonArg::Bool(double_click));
         return Some(PlannedToolCall {
             step_index,
-            tool: "talon_click".to_string(),
+            tool: "click_element".to_string(),
             arguments: args,
             intent: VoiceIntent::ClickSomId {
                 som_id,
@@ -1120,12 +1182,12 @@ fn parse_click_or_key(
     }
 
     let mut args = BTreeMap::new();
-    args.insert("target".to_string(), JsonArg::String(target_clean.clone()));
+    args.insert("query".to_string(), JsonArg::String(target_clean.clone()));
     args.insert("double_click".to_string(), JsonArg::Bool(double_click));
 
     Some(PlannedToolCall {
         step_index,
-        tool: "talon_click".to_string(),
+        tool: "click_element".to_string(),
         arguments: args,
         intent: VoiceIntent::ClickTarget {
             target: target_clean.clone(),
@@ -1312,7 +1374,7 @@ mod tests {
             assert!(plan.is_emergency_stop);
             assert_eq!(plan.steps.len(), 1);
             assert_eq!(plan.steps[0].intent, VoiceIntent::EmergencyStop);
-            assert_eq!(plan.steps[0].tool, "talon_emergency_stop");
+            assert_eq!(plan.steps[0].tool, "kill_switch");
             assert!((plan.confidence - 1.0).abs() < 1e-6);
         }
 
@@ -1331,6 +1393,28 @@ mod tests {
                 "unexpected emergency stop false positive on '{phrase}'"
             );
         }
+
+        // Typing literal "stop" or "then" payload must NOT trip kill-switch or split wrongly.
+        let type_stop = compile_voice_command("type stop sign");
+        assert!(!type_stop.is_emergency_stop);
+        assert_eq!(type_stop.steps.len(), 1);
+        assert_eq!(type_stop.steps[0].tool, "keyboard_type");
+        assert_eq!(
+            type_stop.steps[0].intent,
+            VoiceIntent::TypeText {
+                text: "stop sign".to_string()
+            }
+        );
+
+        let type_then = compile_voice_command("type if x then y");
+        assert!(!type_then.is_emergency_stop);
+        assert_eq!(type_then.steps.len(), 1);
+        assert_eq!(
+            type_then.steps[0].intent,
+            VoiceIntent::TypeText {
+                text: "if x then y".to_string()
+            }
+        );
     }
 
     #[test]
@@ -1350,7 +1434,7 @@ mod tests {
             assert!(!plan.is_emergency_stop);
             assert_eq!(plan.language, expected_lang, "phrase='{phrase}'");
             assert_eq!(plan.steps.len(), 1, "phrase='{phrase}'");
-            assert_eq!(plan.steps[0].tool, "talon_launch_app");
+            assert_eq!(plan.steps[0].tool, "app_launch");
             assert_eq!(
                 plan.steps[0].intent,
                 VoiceIntent::LaunchApp {
@@ -1540,7 +1624,6 @@ mod tests {
 
     #[test]
     fn compound_multi_step_arabic_mixed_and_english_chains() {
-        // Exact compound showcase from specification:
         let plan = compile_voice_command("افتح المتصفح ثم اكتب rust lang ثم اضغط Enter");
         assert!(!plan.is_emergency_stop);
         assert_eq!(plan.language, Language::Mixed);
@@ -1567,7 +1650,6 @@ mod tests {
         );
         assert_eq!(plan.steps[2].step_index, 2);
 
-        // English "and then" + "then" chain:
         let en_plan = compile_voice_command(
             "open terminal and then type cargo test then press enter",
         );
@@ -1592,7 +1674,6 @@ mod tests {
             }
         );
 
-        // Arabic diacritized connector "ثُمَّ" and "وبعدها":
         let ar_chain = compile_voice_command("افتح الملفات ثُمَّ اضغط رقم ٣ وبعدها احفظ");
         assert_eq!(ar_chain.steps.len(), 3);
         assert_eq!(
@@ -1622,7 +1703,7 @@ mod tests {
         let p_ar = compile_voice_command(ar_free);
         assert!(!p_ar.is_emergency_stop);
         assert_eq!(p_ar.steps.len(), 1);
-        assert_eq!(p_ar.steps[0].tool, "talon_delegate_agent");
+        assert_eq!(p_ar.steps[0].tool, "delegate_to_agent");
         assert_eq!(
             p_ar.steps[0].intent,
             VoiceIntent::DelegateToAgent {
@@ -1641,7 +1722,7 @@ mod tests {
         );
 
         let json = p_ar.to_json();
-        assert!(json.contains("\"tool\":\"talon_delegate_agent\""));
+        assert!(json.contains("\"tool\":\"delegate_to_agent\""));
         assert!(json.contains("\"is_emergency_stop\":false"));
         assert!(json.contains("\"language\":\"ar\""));
     }

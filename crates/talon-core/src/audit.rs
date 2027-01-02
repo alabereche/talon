@@ -1,11 +1,21 @@
-//! Tamper-evident SHA-256 hash-chained audit ledger with optional JSONL persistence.
+//! Hash-chained audit ledger with optional JSONL persistence and optional HMAC-SHA256 keying.
+//!
+//! Integrity scope:
+//! - In unkeyed SHA-256 mode, the chain detects accidental corruption and in-place edits,
+//!   reordering, or middle deletions; an adversary with local write access to the log file
+//!   can still rewrite the file from genesis or truncate trailing entries unless keyed
+//!   HMAC-SHA256 mode (with an externally protected key) and an external head anchor are used.
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::crypto::{ct_eq, Sha256};
+use crate::crypto::{ct_eq, hmac_sha256_hex, zeroize_bytes, Sha256};
 use crate::json::JsonValue;
 use crate::types::{RiskLevel, TalonError};
 
@@ -13,6 +23,60 @@ use crate::types::{RiskLevel, TalonError};
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 const AUDIT_HASH_DOMAIN: &[u8] = b"TALON-AUDIT-V1\0";
+const AUDIT_HMAC_DOMAIN: &[u8] = b"TALON-AUDIT-HMAC-V1\0";
+
+/// Maximum audit entries held in memory when loading/appending to avoid unbounded RAM growth.
+const MAX_IN_MEMORY_ENTRIES: usize = 50_000;
+
+const EXPECTED_AUDIT_FIELDS: &[&str] = &[
+    "seq",
+    "timestamp_ms",
+    "tool",
+    "window_id",
+    "window_title",
+    "risk",
+    "outcome",
+    "screen_hash",
+    "detail",
+    "latency_us",
+    "prev_hash",
+    "entry_hash",
+];
+
+#[cfg(unix)]
+struct UnixFileLock(std::os::unix::io::RawFd);
+
+#[cfg(unix)]
+impl UnixFileLock {
+    fn lock_exclusive(file: &fs::File) -> Result<Self, TalonError> {
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_EX: i32 = 2;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open file descriptor borrowed for the lifetime of `file`.
+        let rc = unsafe { flock(fd, LOCK_EX) };
+        if rc != 0 {
+            return Err(TalonError::Io(format!(
+                "failed to acquire exclusive flock on audit ledger: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(Self(fd))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixFileLock {
+    fn drop(&mut self) {
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_UN: i32 = 8;
+        // SAFETY: `self.0` was locked by `lock_exclusive` while `file` is still alive.
+        let _ = unsafe { flock(self.0, LOCK_UN) };
+    }
+}
 
 /// Returns current UNIX epoch time in milliseconds.
 pub fn now_unix_ms() -> u64 {
@@ -37,7 +101,7 @@ pub struct AuditRecordInput {
     pub timestamp_ms: Option<u64>,
 }
 
-/// Single immutable entry in the SHA-256 hash-chained audit ledger.
+/// Single immutable entry in the hash-chained audit ledger.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditEntry {
     pub seq: u64,
@@ -81,6 +145,15 @@ impl AuditEntry {
         h.finalize_hex()
     }
 
+    /// Recomputes the domain-separated HMAC-SHA256 tag over all fields except `entry_hash`.
+    pub fn compute_hmac(&self, key: &[u8; 32]) -> String {
+        let canonical = self.canonical_body_json().to_compact_string();
+        let mut msg = Vec::with_capacity(AUDIT_HMAC_DOMAIN.len() + canonical.len());
+        msg.extend_from_slice(AUDIT_HMAC_DOMAIN);
+        msg.extend_from_slice(canonical.as_bytes());
+        hmac_sha256_hex(key, &msg)
+    }
+
     /// Serializes the full entry (including `entry_hash`) to [`JsonValue`].
     pub fn to_json(&self) -> JsonValue {
         let mut obj = self.canonical_body_json();
@@ -88,8 +161,20 @@ impl AuditEntry {
         obj
     }
 
-    /// Deserializes an [`AuditEntry`] from [`JsonValue`].
+    /// Deserializes an [`AuditEntry`] from [`JsonValue`], rejecting unknown smuggled fields.
     pub fn from_json(v: &JsonValue) -> Result<Self, TalonError> {
+        let map = v.as_obj().ok_or_else(|| TalonError::JsonType {
+            expected: "object",
+            field: "audit_entry".to_string(),
+        })?;
+        for key in map.keys() {
+            if !EXPECTED_AUDIT_FIELDS.contains(&key.as_str()) {
+                return Err(TalonError::JsonType {
+                    expected: "known AuditEntry field",
+                    field: format!("unexpected field '{}'", key),
+                });
+            }
+        }
         let seq = v.get_u64("seq").ok_or_else(|| TalonError::JsonType {
             expected: "u64",
             field: "seq".to_string(),
@@ -192,6 +277,7 @@ pub struct AuditVerifyReport {
     pub entries_checked: usize,
     pub head_seq: u64,
     pub head_hash: String,
+    pub hmac_authenticated: bool,
 }
 
 impl AuditVerifyReport {
@@ -201,15 +287,41 @@ impl AuditVerifyReport {
             ("entries_checked", JsonValue::from(self.entries_checked)),
             ("head_seq", JsonValue::from(self.head_seq)),
             ("head_hash", JsonValue::from(self.head_hash.as_str())),
+            (
+                "hmac_authenticated",
+                JsonValue::from(self.hmac_authenticated),
+            ),
         ])
     }
 }
 
-/// Append-only tamper-evident audit log with optional JSONL persistence on disk.
-#[derive(Debug, Clone)]
+/// Append-only hash-chained audit log with optional JSONL persistence and HMAC-SHA256 keying.
+#[derive(Clone)]
 pub struct AuditLedger {
     entries: Vec<AuditEntry>,
     path: Option<PathBuf>,
+    hmac_key: Option<[u8; 32]>,
+    total_count: u64,
+    head_hash_cache: String,
+}
+
+impl std::fmt::Debug for AuditLedger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLedger")
+            .field("entries_len", &self.entries.len())
+            .field("total_count", &self.total_count)
+            .field("path", &self.path)
+            .field("hmac_key", &self.hmac_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl Drop for AuditLedger {
+    fn drop(&mut self) {
+        if let Some(ref mut k) = self.hmac_key {
+            zeroize_bytes(k);
+        }
+    }
 }
 
 impl Default for AuditLedger {
@@ -224,27 +336,57 @@ impl AuditLedger {
         Self {
             entries: Vec::new(),
             path: None,
+            hmac_key: None,
+            total_count: 0,
+            head_hash_cache: GENESIS_HASH.to_string(),
+        }
+    }
+
+    /// Creates an in-memory audit ledger authenticated with a 32-byte HMAC-SHA256 key.
+    pub fn new_in_memory_keyed(key: [u8; 32]) -> Self {
+        Self {
+            entries: Vec::new(),
+            path: None,
+            hmac_key: Some(key),
+            total_count: 0,
+            head_hash_cache: GENESIS_HASH.to_string(),
         }
     }
 
     /// Opens (or creates on first append) a JSONL-backed audit ledger at `path`.
     ///
-    /// Existing lines are parsed into memory without halting on chain errors so
-    /// callers can invoke [`Self::verify_chain`] to obtain the exact failing sequence number.
+    /// Existing lines are parsed without halting on hash mismatches so callers can
+    /// invoke [`Self::verify_chain`] to obtain the exact failing sequence number.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, TalonError> {
+        Self::open_internal(path, None)
+    }
+
+    /// Opens a JSONL-backed audit ledger configured with a 32-byte HMAC-SHA256 key.
+    pub fn open_with_key(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self, TalonError> {
+        Self::open_internal(path, Some(key))
+    }
+
+    fn open_internal(
+        path: impl AsRef<Path>,
+        hmac_key: Option<[u8; 32]>,
+    ) -> Result<Self, TalonError> {
         let path_buf = path.as_ref().to_path_buf();
         let mut entries = Vec::new();
+        let mut total_count = 0u64;
+        let mut head_hash_cache = GENESIS_HASH.to_string();
 
         if path_buf.exists() {
             let file = fs::File::open(&path_buf)?;
             let reader = BufReader::new(file);
             for (line_idx, line_res) in reader.lines().enumerate() {
                 let line = line_res?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+                if line.is_empty() {
+                    return Err(TalonError::AuditIntegrity {
+                        seq: (line_idx as u64) + 1,
+                        reason: format!("unexpected blank line at line {}", line_idx + 1),
+                    });
                 }
-                let val = JsonValue::parse(trimmed).map_err(|e| TalonError::AuditIntegrity {
+                let val = JsonValue::parse(&line).map_err(|e| TalonError::AuditIntegrity {
                     seq: (line_idx as u64) + 1,
                     reason: format!("corrupted JSON on line {}: {}", line_idx + 1, e),
                 })?;
@@ -252,6 +394,11 @@ impl AuditLedger {
                     seq: (line_idx as u64) + 1,
                     reason: format!("invalid audit entry schema on line {}: {}", line_idx + 1, e),
                 })?;
+                total_count += 1;
+                head_hash_cache = entry.entry_hash.clone();
+                if entries.len() >= MAX_IN_MEMORY_ENTRIES {
+                    entries.remove(0);
+                }
                 entries.push(entry);
             }
         }
@@ -259,25 +406,24 @@ impl AuditLedger {
         Ok(Self {
             entries,
             path: Some(path_buf),
+            hmac_key,
+            total_count,
+            head_hash_cache,
         })
     }
 
-    /// Opens a JSONL-backed audit ledger and immediately verifies its hash chain.
+    /// Opens a JSONL-backed audit ledger and immediately verifies its chain.
     pub fn open_and_verify(path: impl AsRef<Path>) -> Result<Self, TalonError> {
         let ledger = Self::open(path)?;
         ledger.verify_chain()?;
         Ok(ledger)
     }
 
-    /// Appends a new record to the ledger, chaining its SHA-256 hash onto the previous head
-    /// and flushing it to the JSONL file if disk persistence is configured.
+    /// Appends a new record to the ledger, chaining its hash/HMAC onto the previous head
+    /// and durably syncing it to the JSONL file (with `0600` permissions and exclusive lock on Unix).
     pub fn append(&mut self, input: AuditRecordInput) -> Result<AuditEntry, TalonError> {
-        let seq = (self.entries.len() as u64) + 1;
-        let prev_hash = self
-            .entries
-            .last()
-            .map(|e| e.entry_hash.clone())
-            .unwrap_or_else(|| GENESIS_HASH.to_string());
+        let seq = self.total_count + 1;
+        let prev_hash = self.head_hash_cache.clone();
         let timestamp_ms = input.timestamp_ms.unwrap_or_else(now_unix_ms);
 
         let mut entry = AuditEntry {
@@ -294,7 +440,10 @@ impl AuditLedger {
             prev_hash,
             entry_hash: String::new(),
         };
-        entry.entry_hash = entry.compute_hash();
+        entry.entry_hash = match self.hmac_key {
+            Some(ref k) => entry.compute_hmac(k),
+            None => entry.compute_hash(),
+        };
 
         if let Some(ref path) = self.path {
             if let Some(parent) = path.parent() {
@@ -302,12 +451,23 @@ impl AuditLedger {
                     fs::create_dir_all(parent)?;
                 }
             }
-            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut file = opts.open(path)?;
+            #[cfg(unix)]
+            let _lock = UnixFileLock::lock_exclusive(&file)?;
             let serialized = entry.to_json().to_compact_string();
             writeln!(file, "{}", serialized)?;
-            file.flush()?;
+            file.sync_all()?;
         }
 
+        self.total_count = seq;
+        self.head_hash_cache = entry.entry_hash.clone();
+        if self.entries.len() >= MAX_IN_MEMORY_ENTRIES {
+            self.entries.remove(0);
+        }
         self.entries.push(entry.clone());
         Ok(entry)
     }
@@ -321,31 +481,29 @@ impl AuditLedger {
         self.entries[start..].to_vec()
     }
 
-    /// Returns all entries currently held by the ledger.
+    /// Returns all entries currently retained in memory.
     pub fn entries(&self) -> &[AuditEntry] {
         &self.entries
     }
 
-    /// Number of entries in the ledger.
+    /// Total number of entries recorded in the ledger.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.total_count as usize
     }
 
     /// Returns `true` if no entries have been recorded yet.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.total_count == 0
     }
 
     /// Current head sequence number (`0` when empty).
     pub fn head_seq(&self) -> u64 {
-        self.entries.last().map_or(0, |e| e.seq)
+        self.total_count
     }
 
-    /// Current head SHA-256 hash (`GENESIS_HASH` when empty).
+    /// Current head hash/HMAC (`GENESIS_HASH` when empty).
     pub fn head_hash(&self) -> &str {
-        self.entries
-            .last()
-            .map_or(GENESIS_HASH, |e| e.entry_hash.as_str())
+        &self.head_hash_cache
     }
 
     /// Path to the JSONL backing file, if configured.
@@ -353,17 +511,36 @@ impl AuditLedger {
         self.path.as_deref()
     }
 
-    /// Verifies the full SHA-256 hash chain for sequential continuity, link integrity,
-    /// and per-entry content integrity.
+    /// Verifies the full hash chain (streaming from disk when file-backed, or from memory).
     ///
-    /// Detects any modified, reordered, duplicated, or deleted entry and reports the exact
-    /// failing sequence number in [`TalonError::AuditIntegrity`].
+    /// Detects modified, reordered, duplicated, or interior-deleted entries and reports the
+    /// exact failing sequence number in [`TalonError::AuditIntegrity`].
     pub fn verify_chain(&self) -> Result<AuditVerifyReport, TalonError> {
-        Self::verify_entries(&self.entries)
+        if let Some(ref path) = self.path {
+            if path.exists() {
+                return Self::verify_jsonl_file_internal(path, self.hmac_key.as_ref());
+            }
+        }
+        Self::verify_entries_internal(&self.entries, self.hmac_key.as_ref())
     }
 
-    /// Verifies an arbitrary slice of [`AuditEntry`] records.
+    /// Verifies an arbitrary slice of [`AuditEntry`] records in unkeyed SHA-256 mode.
     pub fn verify_entries(entries: &[AuditEntry]) -> Result<AuditVerifyReport, TalonError> {
+        Self::verify_entries_internal(entries, None)
+    }
+
+    /// Verifies an arbitrary slice of [`AuditEntry`] records in keyed HMAC-SHA256 mode.
+    pub fn verify_entries_with_key(
+        entries: &[AuditEntry],
+        key: &[u8; 32],
+    ) -> Result<AuditVerifyReport, TalonError> {
+        Self::verify_entries_internal(entries, Some(key))
+    }
+
+    fn verify_entries_internal(
+        entries: &[AuditEntry],
+        hmac_key: Option<&[u8; 32]>,
+    ) -> Result<AuditVerifyReport, TalonError> {
         let mut expected_prev = GENESIS_HASH;
         for (idx, entry) in entries.iter().enumerate() {
             let expected_seq = (idx as u64) + 1;
@@ -387,12 +564,15 @@ impl AuditLedger {
                 });
             }
 
-            let recomputed = entry.compute_hash();
+            let recomputed = match hmac_key {
+                Some(k) => entry.compute_hmac(k),
+                None => entry.compute_hash(),
+            };
             if !ct_eq(entry.entry_hash.as_bytes(), recomputed.as_bytes()) {
                 return Err(TalonError::AuditIntegrity {
                     seq: entry.seq,
                     reason: format!(
-                        "entry_hash tamper detected at seq {}: expected {}, found {}",
+                        "entry_hash tamper mismatch at seq {}: expected {}, found {}",
                         entry.seq, recomputed, entry.entry_hash
                     ),
                 });
@@ -406,13 +586,91 @@ impl AuditLedger {
             entries_checked: entries.len(),
             head_seq: entries.last().map_or(0, |e| e.seq),
             head_hash: expected_prev.to_string(),
+            hmac_authenticated: hmac_key.is_some(),
         })
     }
 
-    /// Convenience helper to load and verify a JSONL audit file directly from disk.
+    /// Streams and verifies a JSONL audit file directly from disk in unkeyed SHA-256 mode.
     pub fn verify_jsonl_file(path: impl AsRef<Path>) -> Result<AuditVerifyReport, TalonError> {
-        let ledger = Self::open(path)?;
-        ledger.verify_chain()
+        Self::verify_jsonl_file_internal(path.as_ref(), None)
+    }
+
+    /// Streams and verifies a JSONL audit file directly from disk using a 32-byte HMAC-SHA256 key.
+    pub fn verify_jsonl_file_with_key(
+        path: impl AsRef<Path>,
+        key: &[u8; 32],
+    ) -> Result<AuditVerifyReport, TalonError> {
+        Self::verify_jsonl_file_internal(path.as_ref(), Some(key))
+    }
+
+    fn verify_jsonl_file_internal(
+        path: &Path,
+        hmac_key: Option<&[u8; 32]>,
+    ) -> Result<AuditVerifyReport, TalonError> {
+        let file = fs::File::open(path)?;
+        let reader = BufReader::new(file);
+        let mut expected_prev = GENESIS_HASH.to_string();
+        let mut entries_checked = 0usize;
+
+        for (line_idx, line_res) in reader.lines().enumerate() {
+            let line = line_res?;
+            let expected_seq = (line_idx as u64) + 1;
+            if line.is_empty() {
+                return Err(TalonError::AuditIntegrity {
+                    seq: expected_seq,
+                    reason: format!("unexpected blank line at line {}", line_idx + 1),
+                });
+            }
+            let val = JsonValue::parse(&line).map_err(|e| TalonError::AuditIntegrity {
+                seq: expected_seq,
+                reason: format!("corrupted JSON on line {}: {}", line_idx + 1, e),
+            })?;
+            let entry = AuditEntry::from_json(&val).map_err(|e| TalonError::AuditIntegrity {
+                seq: expected_seq,
+                reason: format!("invalid audit entry schema on line {}: {}", line_idx + 1, e),
+            })?;
+            if entry.seq != expected_seq {
+                return Err(TalonError::AuditIntegrity {
+                    seq: expected_seq,
+                    reason: format!(
+                        "sequence discontinuity or reorder: expected seq {}, found seq {}",
+                        expected_seq, entry.seq
+                    ),
+                });
+            }
+            if !ct_eq(entry.prev_hash.as_bytes(), expected_prev.as_bytes()) {
+                return Err(TalonError::AuditIntegrity {
+                    seq: entry.seq,
+                    reason: format!(
+                        "prev_hash mismatch at seq {}: expected {}, found {}",
+                        entry.seq, expected_prev, entry.prev_hash
+                    ),
+                });
+            }
+            let recomputed = match hmac_key {
+                Some(k) => entry.compute_hmac(k),
+                None => entry.compute_hash(),
+            };
+            if !ct_eq(entry.entry_hash.as_bytes(), recomputed.as_bytes()) {
+                return Err(TalonError::AuditIntegrity {
+                    seq: entry.seq,
+                    reason: format!(
+                        "entry_hash tamper mismatch at seq {}: expected {}, found {}",
+                        entry.seq, recomputed, entry.entry_hash
+                    ),
+                });
+            }
+            expected_prev = entry.entry_hash;
+            entries_checked += 1;
+        }
+
+        Ok(AuditVerifyReport {
+            valid: true,
+            entries_checked,
+            head_seq: entries_checked as u64,
+            head_hash: expected_prev,
+            hmac_authenticated: hmac_key.is_some(),
+        })
     }
 }
 

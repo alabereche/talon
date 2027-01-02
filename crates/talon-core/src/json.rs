@@ -5,8 +5,14 @@ use std::fmt;
 
 use crate::types::TalonError;
 
-/// Maximum nesting depth permitted by the JSON parser (RFC 8259 DoS guard).
+///// Maximum nesting depth permitted by the JSON parser and serializer (RFC 8259 DoS guard).
 pub const MAX_JSON_DEPTH: usize = 128;
+
+/// Maximum input document size in bytes accepted by [`JsonValue::parse`] (32 MiB DoS guard).
+pub const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum total JSON values/entries permitted in a single parsed document (DoS guard).
+pub const MAX_JSON_NODES: usize = 250_000;
 
 /// Canonical JSON value representation with deterministic object key ordering (`BTreeMap`).
 #[derive(Debug, Clone, PartialEq)]
@@ -14,10 +20,40 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     Int(i64),
+    Uint(u64),
     Float(f64),
     String(String),
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
+}
+
+impl Drop for JsonValue {
+    fn drop(&mut self) {
+        if !matches!(self, JsonValue::Array(_) | JsonValue::Object(_)) {
+            return;
+        }
+        let mut stack = Vec::new();
+        match self {
+            JsonValue::Array(arr) => stack.append(arr),
+            JsonValue::Object(map) => {
+                for (_, v) in std::mem::take(map) {
+                    stack.push(v);
+                }
+            }
+            _ => {}
+        }
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                JsonValue::Array(arr) => stack.append(arr),
+                JsonValue::Object(map) => {
+                    for (_, v) in std::mem::take(map) {
+                        stack.push(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Parses an RFC 8259 JSON document into a [`JsonValue`].
@@ -28,6 +64,16 @@ pub fn parse_json(input: &str) -> Result<JsonValue, TalonError> {
 impl JsonValue {
     /// Parses an RFC 8259 JSON string into a [`JsonValue`].
     pub fn parse(input: &str) -> Result<Self, TalonError> {
+        if input.len() > MAX_JSON_BYTES {
+            return Err(TalonError::JsonParse {
+                message: format!(
+                    "JSON document exceeds maximum size of {} bytes",
+                    MAX_JSON_BYTES
+                ),
+                line: 1,
+                col: 1,
+            });
+        }
         let mut parser = Parser::new(input);
         let value = parser.parse_value(0)?;
         parser.skip_ws();
@@ -119,7 +165,7 @@ impl JsonValue {
         matches!(self, JsonValue::Null)
     }
 
-    /// Returns the string slice if `self` is `JsonValue::String`.
+    /// Returns a string slice if `self` is `JsonValue::String`.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             JsonValue::String(s) => Some(s.as_str()),
@@ -127,32 +173,30 @@ impl JsonValue {
         }
     }
 
-    /// Returns an `i64` if `self` is `JsonValue::Int`.
+    /// Returns an `i64` if `self` is `JsonValue::Int` or a `JsonValue::Uint` within `i64::MAX`.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Int(n) => Some(*n),
+            JsonValue::Uint(u) => i64::try_from(*u).ok(),
             _ => None,
         }
     }
 
-    /// Returns a `u64` if `self` is a non-negative integer value.
+    /// Returns a `u64` if `self` is a non-negative integer (`Int >= 0` or `Uint`).
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             JsonValue::Int(n) if *n >= 0 => Some(*n as u64),
-            JsonValue::Float(f)
-                if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= (u64::MAX as f64) =>
-            {
-                Some(*f as u64)
-            }
+            JsonValue::Uint(u) => Some(*u),
             _ => None,
         }
     }
 
-    /// Returns an `f64` if `self` is `JsonValue::Float` or `JsonValue::Int`.
+    /// Returns an `f64` if `self` is a JSON number (`Float`, `Int`, or `Uint`).
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             JsonValue::Float(f) => Some(*f),
             JsonValue::Int(n) => Some(*n as f64),
+            JsonValue::Uint(u) => Some(*u as f64),
             _ => None,
         }
     }
@@ -219,7 +263,7 @@ impl JsonValue {
     /// Serializes to deterministic compact RFC 8259 JSON (sorted object keys, no whitespace).
     pub fn to_compact_string(&self) -> String {
         let mut out = String::new();
-        self.write_compact(&mut out);
+        self.write_compact(&mut out, 0);
         out
     }
 
@@ -231,11 +275,15 @@ impl JsonValue {
     /// Serializes to deterministic pretty-printed JSON with a custom indentation width.
     pub fn to_pretty_string_indent(&self, indent: usize) -> String {
         let mut out = String::new();
-        self.write_pretty(&mut out, indent, 0);
+        self.write_pretty(&mut out, indent.min(16), 0);
         out
     }
 
-    fn write_compact(&self, out: &mut String) {
+    fn write_compact(&self, out: &mut String, depth: usize) {
+        if depth > MAX_JSON_DEPTH {
+            out.push_str("null");
+            return;
+        }
         match self {
             JsonValue::Null => out.push_str("null"),
             JsonValue::Bool(true) => out.push_str("true"),
@@ -243,6 +291,10 @@ impl JsonValue {
             JsonValue::Int(n) => {
                 use fmt::Write;
                 let _ = write!(out, "{}", n);
+            }
+            JsonValue::Uint(u) => {
+                use fmt::Write;
+                let _ = write!(out, "{}", u);
             }
             JsonValue::Float(f) => write_json_float(*f, out),
             JsonValue::String(s) => write_escaped_string(s, out),
@@ -252,7 +304,7 @@ impl JsonValue {
                     if i > 0 {
                         out.push(',');
                     }
-                    item.write_compact(out);
+                    item.write_compact(out, depth + 1);
                 }
                 out.push(']');
             }
@@ -264,7 +316,7 @@ impl JsonValue {
                     }
                     write_escaped_string(k, out);
                     out.push(':');
-                    v.write_compact(out);
+                    v.write_compact(out, depth + 1);
                 }
                 out.push('}');
             }
@@ -272,19 +324,24 @@ impl JsonValue {
     }
 
     fn write_pretty(&self, out: &mut String, indent: usize, level: usize) {
+        if level > MAX_JSON_DEPTH {
+            out.push_str("null");
+            return;
+        }
         match self {
             JsonValue::Null
             | JsonValue::Bool(_)
             | JsonValue::Int(_)
+            | JsonValue::Uint(_)
             | JsonValue::Float(_)
-            | JsonValue::String(_) => self.write_compact(out),
+            | JsonValue::String(_) => self.write_compact(out, level),
             JsonValue::Array(items) => {
                 if items.is_empty() {
                     out.push_str("[]");
                     return;
                 }
                 out.push_str("[\n");
-                let child_pad = (level + 1) * indent;
+                let child_pad = level.saturating_add(1).saturating_mul(indent);
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
                         out.push_str(",\n");
@@ -293,7 +350,7 @@ impl JsonValue {
                     item.write_pretty(out, indent, level + 1);
                 }
                 out.push('\n');
-                push_spaces(out, level * indent);
+                push_spaces(out, level.saturating_mul(indent));
                 out.push(']');
             }
             JsonValue::Object(map) => {
@@ -302,7 +359,7 @@ impl JsonValue {
                     return;
                 }
                 out.push_str("{\n");
-                let child_pad = (level + 1) * indent;
+                let child_pad = level.saturating_add(1).saturating_mul(indent);
                 for (i, (k, v)) in map.iter().enumerate() {
                     if i > 0 {
                         out.push_str(",\n");
@@ -313,7 +370,7 @@ impl JsonValue {
                     v.write_pretty(out, indent, level + 1);
                 }
                 out.push('\n');
-                push_spaces(out, level * indent);
+                push_spaces(out, level.saturating_mul(indent));
                 out.push('}');
             }
         }
@@ -355,7 +412,7 @@ impl From<u64> for JsonValue {
         if v <= i64::MAX as u64 {
             JsonValue::Int(v as i64)
         } else {
-            JsonValue::Float(v as f64)
+            JsonValue::Uint(v)
         }
     }
 }
@@ -450,12 +507,21 @@ fn write_escaped_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
+fn format_byte(b: u8) -> String {
+    if b.is_ascii_graphic() || b == b' ' {
+        format!("'{}'", b as char)
+    } else {
+        format!("0x{:02X}", b)
+    }
+}
+
 struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
     line: usize,
     col: usize,
+    nodes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -466,7 +532,19 @@ impl<'a> Parser<'a> {
             pos: 0,
             line: 1,
             col: 1,
+            nodes: 0,
         }
+    }
+
+    fn count_node(&mut self) -> Result<(), TalonError> {
+        self.nodes += 1;
+        if self.nodes > MAX_JSON_NODES {
+            return Err(self.err(format!(
+                "JSON document exceeds maximum of {} nodes",
+                MAX_JSON_NODES
+            )));
+        }
+        Ok(())
     }
 
     fn is_eof(&self) -> bool {
@@ -518,6 +596,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, TalonError> {
+        self.count_node()?;
         self.skip_ws();
         let b = self
             .peek()
@@ -530,7 +609,7 @@ impl<'a> Parser<'a> {
             b'[' => self.parse_array(depth),
             b'{' => self.parse_object(depth),
             b'-' | b'0'..=b'9' => self.parse_number(),
-            _ => Err(self.err(format!("unexpected character '{}'", b as char))),
+            _ => Err(self.err(format!("unexpected byte {}", format_byte(b)))),
         }
     }
 
@@ -584,8 +663,8 @@ impl<'a> Parser<'a> {
                 }
                 Some(other) => {
                     return Err(self.err(format!(
-                        "expected ',' or ']' in array, found '{}'",
-                        other as char
+                        "expected ',' or ']' in array, found {}",
+                        format_byte(other)
                     )));
                 }
                 None => return Err(self.err("unterminated JSON array")),
@@ -613,6 +692,8 @@ impl<'a> Parser<'a> {
             if self.peek() != Some(b'"') {
                 return Err(self.err("expected string key in JSON object"));
             }
+            let key_line = self.line;
+            let key_col = self.col;
             let key = self.parse_string()?;
             self.skip_ws();
             match self.peek() {
@@ -622,6 +703,13 @@ impl<'a> Parser<'a> {
                 _ => return Err(self.err("expected ':' after object key")),
             }
             let value = self.parse_value(next_depth)?;
+            if map.contains_key(&key) {
+                return Err(self.err_at(
+                    key_line,
+                    key_col,
+                    format!("duplicate JSON object key '{}'", key),
+                ));
+            }
             map.insert(key, value);
             self.skip_ws();
             match self.peek() {
@@ -634,8 +722,8 @@ impl<'a> Parser<'a> {
                 }
                 Some(other) => {
                     return Err(self.err(format!(
-                        "expected ',' or '}}' in object, found '{}'",
-                        other as char
+                        "expected ',' or '}}' in object, found {}",
+                        format_byte(other)
                     )));
                 }
                 None => return Err(self.err("unterminated JSON object")),
@@ -831,6 +919,11 @@ impl<'a> Parser<'a> {
         if !is_float {
             if let Ok(i) = slice.parse::<i64>() {
                 return Ok(JsonValue::Int(i));
+            }
+            if !slice.starts_with('-') {
+                if let Ok(u) = slice.parse::<u64>() {
+                    return Ok(JsonValue::Uint(u));
+                }
             }
         }
 

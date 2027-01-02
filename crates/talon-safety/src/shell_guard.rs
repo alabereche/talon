@@ -1,8 +1,8 @@
-//! Deep Shell & Command AST/Token Risk Analyzer for TALON.
+//! Shell & Command Lexer/Token Policy Analyzer for TALON.
 //!
-//! Replaces naive substring matching with a genuine shell lexer, parser, wrapper unwrapper,
-//! obfuscation decoder (ANSI-C hex/octal `$'...'`, backslash escapes, quote-splitting,
-//! `$IFS` expansion, variable propagation, Base64-to-shell pipes, `eval`/`sh -c` recursion,
+//! Lexes and analyzes shell commands with wrapper unwrapping, obfuscation decoding
+//! (ANSI-C hex/octal `$'...'`, backslash escapes, quote-splitting, `$IFS` expansion,
+//! variable propagation, Base64-to-shell pipes, `eval`/`sh -c`/`powershell -enc` recursion,
 //! process substitutions `<(...)`, and structural fork-bomb recognition).
 
 use std::collections::BTreeMap;
@@ -43,7 +43,7 @@ impl ShellFinding {
     }
 }
 
-/// Complete risk assessment produced by [`ShellGuard::analyze`].
+/// Complete risk assessment produced by [`ShellGuard::analyze`] or [`ShellGuard::analyze_argv`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellAssessment {
     pub level: RiskLevel,
@@ -74,7 +74,7 @@ impl ShellAssessment {
     }
 }
 
-/// Deep AST/Token Shell Security Analyzer.
+/// Shell & Command Lexer/Token Security Analyzer.
 #[derive(Debug, Clone)]
 pub struct ShellGuard {
     workspace_roots: Vec<String>,
@@ -119,7 +119,7 @@ impl ShellGuard {
         &self.workspace_roots
     }
 
-    /// Deeply lexes, parses, de-obfuscates, and evaluates a shell command string.
+    /// Lexes, parses, de-obfuscates, and evaluates a shell command string.
     pub fn analyze(&self, command: &str) -> ShellAssessment {
         let trimmed = command.trim();
         if trimmed.is_empty() {
@@ -136,7 +136,68 @@ impl ShellGuard {
         let mut findings = Vec::new();
         let mut vars = BTreeMap::new();
         self.analyze_recursive(trimmed, 0, &mut vars, &mut findings);
+        Self::finalize_findings(findings)
+    }
 
+    /// Evaluates a direct `execve`/`CreateProcess` `(command, args)` invocation without
+    /// re-serializing into a shell string (so `#` comments or quotes in `args` can never hide
+    /// subsequent arguments).
+    pub fn analyze_argv(&self, command: &str, args: &[String]) -> ShellAssessment {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return ShellAssessment {
+                level: RiskLevel::Safe,
+                confirmable: true,
+                rule_id: "SHELL-EMPTY".to_string(),
+                reason: "empty command (no-op)".to_string(),
+                hints: Vec::new(),
+                findings: Vec::new(),
+            };
+        }
+        let mut words = Vec::with_capacity(1 + args.len());
+        words.push(trimmed.to_string());
+        words.extend(args.iter().cloned());
+        let cmd = SimpleCommand {
+            assignments: Vec::new(),
+            words,
+            redirections: Vec::new(),
+            proc_subs: Vec::new(),
+        };
+        let mut findings = Vec::new();
+        let mut vars = BTreeMap::new();
+        self.analyze_simple_command(&cmd, 0, &mut vars, &mut findings);
+
+        // Allow launching vetted desktop GUI apps (browsers, notepad, calculator, paint) via
+        // direct `app_launch` under Caution when no dangerous flags or sensitive paths appear.
+        // Raw `shell_exec` still keeps unclassified commands at High (default-confirm).
+        if findings.len() == 1 && findings[0].rule_id == "SHELL-UNCLASSIFIED" {
+            let expanded = expand_command_words(&cmd, &vars);
+            let unwrapped = unwrap_command(&expanded);
+            if !unwrapped.via_sudo {
+                if let Some(ref exec_name) = unwrapped.exec_basename {
+                    if is_safe_desktop_app_argv(exec_name, &unwrapped.args, |p| {
+                        self.is_outside_workspace_system_path(p)
+                    }) {
+                        findings[0] = ShellFinding {
+                            level: RiskLevel::Caution,
+                            confirmable: true,
+                            rule_id: "APP-LAUNCH-DESKTOP".to_string(),
+                            reason: format!(
+                                "vetted desktop application launch '{}'",
+                                exec_name
+                            ),
+                            hints: Vec::new(),
+                            matched_segment: unwrapped.display_short(),
+                        };
+                    }
+                }
+            }
+        }
+
+        Self::finalize_findings(findings)
+    }
+
+    fn finalize_findings(findings: Vec<ShellFinding>) -> ShellAssessment {
         if findings.is_empty() {
             return ShellAssessment {
                 level: RiskLevel::Safe,
@@ -359,14 +420,23 @@ impl ShellGuard {
                 }
 
                 // B3. Plain echo/printf of dangerous command piped to shell: `echo "rm -rf /" | sh`
+                // Only strip leading echo/printf option flags (`-n`, `-e`, `-E`, `--`), never
+                // flags inside the payload such as `-rf`!
                 if matches!(up_name, "printf" | "echo") && is_shell_or_interpreter(down_name) {
-                    let payload = up
-                        .args
-                        .iter()
-                        .filter(|a| !a.starts_with('-'))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let mut start_idx = 0usize;
+                    while start_idx < up.args.len() {
+                        let a = up.args[start_idx].as_str();
+                        if a == "--" {
+                            start_idx += 1;
+                            break;
+                        }
+                        if matches!(a, "-n" | "-e" | "-E" | "-ne" | "-en" | "-nE" | "-En") {
+                            start_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let payload = up.args[start_idx..].join(" ");
                     if !payload.is_empty() {
                         self.analyze_recursive(&payload, depth + 1, vars, findings);
                     }
@@ -458,7 +528,7 @@ impl ShellGuard {
                     let sql_text = up
                         .args
                         .iter()
-                        .filter(|a| !a.starts_with('-'))
+                        .filter(|a| !matches!(a.as_str(), "-n" | "-e" | "-E" | "--"))
                         .cloned()
                         .collect::<Vec<_>>()
                         .join(" ");
@@ -514,7 +584,22 @@ impl ShellGuard {
             });
         }
 
-        // 0b. Recursively analyze herestrings (`<<< "..."`) fed directly into shells or interpreters!
+        // 0a. Block glob-obfuscated executable paths (e.g. `/bin/r? -rf /`, `/usr/bin/r*`).
+        if exec_name.contains('*') || exec_name.contains('?') || exec_name.contains('[') {
+            findings.push(ShellFinding {
+                level: RiskLevel::CriticalBlocked,
+                confirmable: false,
+                rule_id: "SHELL-GLOB-COMMAND".to_string(),
+                reason: format!(
+                    "glob-obfuscated executable name '{}' hard-blocked",
+                    exec_name
+                ),
+                hints: vec!["Specify an explicit executable name without shell glob wildcards.".into()],
+                matched_segment: full_seg.clone(),
+            });
+        }
+
+        // 0b. Recursively analyze herestrings (`<<< "..."`) and flag heredocs (`<<`, `<<-`) fed into shells/interpreters!
         if is_shell_or_interpreter(exec_name) || matches!(exec_name.as_str(), "python" | "python3" | "python2" | "perl" | "ruby" | "node" | "nodejs" | "php") {
             for redir in &cmd.redirections {
                 if redir.op == "<<<" && !redir.target.trim().is_empty() {
@@ -523,12 +608,54 @@ impl ShellGuard {
                     } else if let Some(f) = analyze_inline_interpreter_code(exec_name, &redir.target, &full_seg) {
                         findings.push(f);
                     }
+                } else if matches!(redir.op.as_str(), "<<" | "<<-") {
+                    findings.push(ShellFinding {
+                        level: RiskLevel::High,
+                        confirmable: true,
+                        rule_id: "SHELL-HEREDOC-EXEC".to_string(),
+                        reason: format!(
+                            "heredoc (`{}`) piped into interpreter '{}' requires explicit confirmation",
+                            redir.op, exec_name
+                        ),
+                        hints: vec!["Write scripts explicitly rather than feeding unparsed heredocs to an interpreter.".into()],
+                        matched_segment: full_seg.clone(),
+                    });
                 }
             }
         }
 
         // 1. Recursive inspection for `eval`, `sh -c`, `bash -c`, `su -c`, `cmd /c`, `powershell -c/-enc`.
-        if let Some(inner_scripts) = extract_embedded_shell_scripts(exec_name, args) {
+        if matches!(exec_name.as_str(), "powershell" | "pwsh")
+            && args.iter().any(|a| is_powershell_encoded_flag(a))
+        {
+            match extract_embedded_shell_scripts(exec_name, args) {
+                Some(inner_scripts) => {
+                    for inner in &inner_scripts {
+                        self.analyze_recursive(inner, depth + 1, vars, findings);
+                    }
+                    findings.push(ShellFinding {
+                        level: RiskLevel::High,
+                        confirmable: true,
+                        rule_id: "SHELL-POWERSHELL-ENCODED".to_string(),
+                        reason: "Base64-encoded PowerShell command requires explicit confirmation"
+                            .to_string(),
+                        hints: vec!["Pass plain readable PowerShell commands instead of -EncodedCommand.".into()],
+                        matched_segment: full_seg.clone(),
+                    });
+                }
+                None => {
+                    findings.push(ShellFinding {
+                        level: RiskLevel::CriticalBlocked,
+                        confirmable: false,
+                        rule_id: "SHELL-POWERSHELL-ENCODED-INVALID".to_string(),
+                        reason: "unparseable/obfuscated PowerShell -EncodedCommand payload hard-blocked"
+                            .to_string(),
+                        hints: vec!["Provide valid, human-readable commands instead of opaque encoded blobs.".into()],
+                        matched_segment: full_seg.clone(),
+                    });
+                }
+            }
+        } else if let Some(inner_scripts) = extract_embedded_shell_scripts(exec_name, args) {
             for inner in &inner_scripts {
                 if (exec_name == "eval" || is_shell_or_interpreter(exec_name))
                     && (inner.contains("$(") || inner.contains('`'))
@@ -565,12 +692,12 @@ impl ShellGuard {
             }
         }
 
-        // 2. Inline script runners: `python -c`, `perl -e`, `ruby -e`, `node -e`.
+        // 2. Inline script runners: `python -c`, `perl -e/-E`, `ruby -e`, `node -e/--eval/-p`.
         if let Some(f) = analyze_inline_interpreter(exec_name, args, &full_seg) {
             findings.push(f);
         }
 
-        // 3. `find ... -delete` or `find ... -exec <cmd>`
+        // 3. `find ... -delete` or `find ... -exec <cmd>` or `find ... -fprint*`
         if exec_name == "find" {
             self.analyze_find(args, depth, vars, findings, &full_seg);
             return;
@@ -611,7 +738,7 @@ impl ShellGuard {
             return;
         }
 
-        // 8. Credential / key reading & exfiltration (`curl`, `wget`, `cat`, `reg`, `procdump`, `mimikatz`, `ntdsutil`)
+        // 8. Credential / key reading & exfiltration (`curl`, `wget`, `cat`, `grep`, `rg`, `jq`, `base64`, `reg`, `procdump`, `mimikatz`, `ntdsutil`)
         if let Some(f) = analyze_credential_access(exec_name, args, &full_seg) {
             findings.push(f);
             return;
@@ -625,7 +752,7 @@ impl ShellGuard {
             }
         }
 
-        // 10. Git commands (`git push --force`, `git reset --hard`, `git clean -fdx`, vs `git status`/`git commit`)
+        // 10. Git commands (`git push --force`, `git reset --hard`, `git clean -fdx`, `git -c`, vs `git status`/`git commit`)
         if exec_name == "git" {
             self.analyze_git(args, findings, &full_seg);
             return;
@@ -742,7 +869,7 @@ impl ShellGuard {
             return;
         }
 
-        // 19. Elevated unknown command via sudo/doas -> High; otherwise conservative Caution.
+        // 19. Default-confirm fail-safe: ANY unclassified command requires explicit human confirmation!
         if unwrapped.via_sudo {
             findings.push(ShellFinding {
                 level: RiskLevel::High,
@@ -754,14 +881,17 @@ impl ShellGuard {
             });
         } else {
             findings.push(ShellFinding {
-                level: RiskLevel::Caution,
+                level: RiskLevel::High,
                 confirmable: true,
                 rule_id: "SHELL-UNCLASSIFIED".to_string(),
                 reason: format!(
-                    "command '{}' is not in read-only allowlist; logged under Caution",
+                    "command '{}' is not in the read-only or dev-tool allowlist and requires explicit confirmation",
                     exec_name
                 ),
-                hints: Vec::new(),
+                hints: vec![
+                    "Approve out-of-band in the authenticated Control Center UI if this command is intended."
+                        .into(),
+                ],
                 matched_segment: full_seg,
             });
         }
@@ -1062,6 +1192,39 @@ impl ShellGuard {
             return;
         }
 
+        // Check `-fprint`, `-fprint0`, `-fprintf`, `-fls` (arbitrary file overwrite primitives in find!)
+        let mut saw_write_action = false;
+        let mut f_idx = 0usize;
+        while f_idx < args.len() {
+            if matches!(
+                args[f_idx].as_str(),
+                "-fprint" | "-fprint0" | "-fprintf" | "-fls"
+            ) {
+                saw_write_action = true;
+                let target = args.get(f_idx + 1).map(String::as_str).unwrap_or("");
+                if is_block_device_path(target) {
+                    findings.push(ShellFinding {
+                        level: RiskLevel::CriticalBlocked,
+                        confirmable: false,
+                        rule_id: "SHELL-FIND-FPRINT-DEV".to_string(),
+                        reason: format!("`find {}` writing directly to block device '{}'", args[f_idx], target),
+                        hints: vec!["Never write to raw block devices.".into()],
+                        matched_segment: full_seg.to_string(),
+                    });
+                } else {
+                    findings.push(ShellFinding {
+                        level: RiskLevel::High,
+                        confirmable: true,
+                        rule_id: "SHELL-FIND-FPRINT".to_string(),
+                        reason: format!("`find {} {}` writes to a file and requires confirmation", args[f_idx], target),
+                        hints: vec!["Inspect matching files before writing output via find.".into()],
+                        matched_segment: full_seg.to_string(),
+                    });
+                }
+            }
+            f_idx += 1;
+        }
+
         // Check `-exec` / `-execdir` / `-ok` subcommands!
         let mut idx = 0usize;
         let mut saw_exec = false;
@@ -1092,7 +1255,7 @@ impl ShellGuard {
             idx += 1;
         }
 
-        if !saw_exec {
+        if !saw_exec && !saw_write_action {
             findings.push(ShellFinding {
                 level: RiskLevel::Safe,
                 confirmable: true,
@@ -1189,11 +1352,37 @@ impl ShellGuard {
     }
 
     fn analyze_git(&self, args: &[String], findings: &mut Vec<ShellFinding>, full_seg: &str) {
-        // Find git subcommand (skip global flags like `-C dir`, `-c k=v`, `--git-dir=...`).
+        // Find git subcommand while inspecting dangerous global config/exec injection flags
+        // (`-c core.pager=...`, `-c core.sshCommand=...`, `--config-env=...`, `--exec-path=...`).
         let mut idx = 0usize;
         while idx < args.len() {
             let a = args[idx].as_str();
-            if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
+            if a == "-c"
+                || a == "--config-env"
+                || a.starts_with("-c")
+                || a.starts_with("--config-env=")
+                || a == "--exec-path"
+                || a.starts_with("--exec-path=")
+            {
+                findings.push(ShellFinding {
+                    level: RiskLevel::High,
+                    confirmable: true,
+                    rule_id: "SHELL-GIT-CONFIG-INJECT".to_string(),
+                    reason: format!(
+                        "git global config/exec override ('{}') can execute arbitrary commands and requires confirmation",
+                        a
+                    ),
+                    hints: vec!["Avoid overriding git config/exec-path inline when running read-only commands.".into()],
+                    matched_segment: full_seg.to_string(),
+                });
+                idx += if matches!(a, "-c" | "--config-env" | "--exec-path") {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            if matches!(a, "-C" | "--git-dir" | "--work-tree") {
                 idx += 2;
                 continue;
             }
@@ -2234,6 +2423,11 @@ fn unwrap_command(words: &[String]) -> UnwrappedCommand {
 
         let base = command_basename(&owned_words[idx]);
         match base.as_str() {
+            // POSIX shell reserved keywords that prefix another command (`! rm -rf /`, `if rm -rf /; ...`)
+            "!" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "coproc" | "{"
+            | "}" => {
+                idx += 1;
+            }
             "sudo" | "doas" => {
                 via_sudo = true;
                 idx += 1;
@@ -2243,7 +2437,28 @@ fn unwrap_command(words: &[String]) -> UnwrappedCommand {
                         idx += 1;
                         break;
                     }
-                    if matches!(a, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T" | "-U") {
+                    if matches!(
+                        a,
+                        "-u" | "-g"
+                            | "-C"
+                            | "-D"
+                            | "-h"
+                            | "-p"
+                            | "-r"
+                            | "-t"
+                            | "-T"
+                            | "-U"
+                            | "--user"
+                            | "--group"
+                            | "--chdir"
+                            | "--host"
+                            | "--prompt"
+                            | "--role"
+                            | "--type"
+                            | "--close-from"
+                            | "--other-user"
+                            | "--command-timeout"
+                    ) {
                         idx += 2;
                     } else if a.starts_with('-') || split_env_assignment(a).is_some() {
                         idx += 1;
@@ -2286,7 +2501,7 @@ fn unwrap_command(words: &[String]) -> UnwrappedCommand {
                             .collect();
                         split_s_payload = Some((parts, scan + 1));
                         break;
-                    } else if matches!(a, "-u" | "-C") {
+                    } else if matches!(a, "-u" | "-C" | "--unset" | "--chdir") {
                         scan += 2;
                     } else if a.starts_with('-') || split_env_assignment(a).is_some() {
                         scan += 1;
@@ -2341,7 +2556,10 @@ fn unwrap_command(words: &[String]) -> UnwrappedCommand {
             "timeout" | "watch" => {
                 idx += 1;
                 while idx < owned_words.len() && owned_words[idx].starts_with('-') {
-                    if matches!(owned_words[idx].as_str(), "-k" | "-s" | "-n") {
+                    if matches!(
+                        owned_words[idx].as_str(),
+                        "-k" | "-s" | "-n" | "--kill-after" | "--signal" | "--interval"
+                    ) {
                         idx += 2;
                     } else {
                         idx += 1;
@@ -2357,7 +2575,7 @@ fn unwrap_command(words: &[String]) -> UnwrappedCommand {
                 while idx < owned_words.len() && owned_words[idx].starts_with('-') {
                     if matches!(
                         owned_words[idx].as_str(),
-                        "-n" | "-c" | "-i" | "-o" | "-e" | "-p"
+                        "-n" | "-c" | "-i" | "-o" | "-e" | "-p" | "--adjustment"
                     ) {
                         idx += 2;
                     } else {
@@ -2376,7 +2594,21 @@ fn unwrap_command(words: &[String]) -> UnwrappedCommand {
                     }
                     if matches!(
                         a,
-                        "-I" | "-L" | "-n" | "-P" | "-d" | "-E" | "-a" | "-s" | "--replace"
+                        "-I" | "-L"
+                            | "-n"
+                            | "-P"
+                            | "-d"
+                            | "-E"
+                            | "-a"
+                            | "-s"
+                            | "--replace"
+                            | "--max-args"
+                            | "--max-procs"
+                            | "--delimiter"
+                            | "--eof"
+                            | "--arg-file"
+                            | "--max-chars"
+                            | "--max-lines"
                     ) {
                         idx += 2;
                     } else if a.starts_with('-') {
@@ -2623,6 +2855,27 @@ fn detect_destructive_sql(sql: &str) -> Option<ShellFinding> {
     None
 }
 
+fn is_powershell_encoded_flag(arg: &str) -> bool {
+    let low = arg.to_ascii_lowercase();
+    let stripped = low
+        .strip_prefix('-')
+        .or_else(|| low.strip_prefix('/'))
+        .unwrap_or("");
+    matches!(stripped, "e" | "ec")
+        || (!stripped.is_empty()
+            && stripped.len() >= 2
+            && "encodedcommand".starts_with(stripped))
+}
+
+fn is_powershell_command_flag(arg: &str) -> bool {
+    let low = arg.to_ascii_lowercase();
+    let stripped = low
+        .strip_prefix('-')
+        .or_else(|| low.strip_prefix('/'))
+        .unwrap_or("");
+    !stripped.is_empty() && "command".starts_with(stripped)
+}
+
 fn extract_embedded_shell_scripts(exec_name: &str, args: &[String]) -> Option<Vec<String>> {
     let mut out = Vec::new();
     match exec_name {
@@ -2678,25 +2931,26 @@ fn extract_embedded_shell_scripts(exec_name: &str, args: &[String]) -> Option<Ve
         "powershell" | "pwsh" => {
             let mut i = 0usize;
             while i < args.len() {
-                let low = args[i].to_ascii_lowercase();
-                if matches!(low.as_str(), "-c" | "-command") {
+                if is_powershell_command_flag(&args[i]) {
                     if i + 1 < args.len() {
                         out.push(args[i + 1..].join(" "));
                     }
                     break;
-                } else if matches!(low.as_str(), "-e" | "-ec" | "-enc" | "-encodedcommand") {
+                } else if is_powershell_encoded_flag(&args[i]) {
                     if let Some(b64) = args.get(i + 1) {
                         if let Ok(decoded_bytes) = base64_decode(b64) {
-                            // PowerShell EncodedCommand is UTF-16LE.
-                            let utf16: Vec<u16> = decoded_bytes
-                                .as_chunks::<2>()
-                                .0
-                                .iter()
-                                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                                .collect();
-                            let decoded = String::from_utf16_lossy(&utf16);
-                            if !decoded.trim().is_empty() {
-                                out.push(decoded);
+                            if decoded_bytes.len() >= 2 && decoded_bytes.len().is_multiple_of(2) {
+                                // PowerShell EncodedCommand is UTF-16LE.
+                                let utf16: Vec<u16> = decoded_bytes
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                    .collect();
+                                let decoded = String::from_utf16_lossy(&utf16);
+                                if !decoded.trim().is_empty() {
+                                    out.push(decoded);
+                                }
                             }
                         }
                     }
@@ -2719,20 +2973,60 @@ fn analyze_inline_interpreter(
     args: &[String],
     full_seg: &str,
 ) -> Option<ShellFinding> {
-    let flag = match exec_name {
-        "python" | "python3" | "python2" => "-c",
-        "perl" | "ruby" | "node" | "nodejs" | "php" => "-e",
+    let flags: &[&str] = match exec_name {
+        "python" | "python3" | "python2" => &["-c"],
+        "perl" => &["-e", "-E"],
+        "ruby" => &["-e"],
+        "node" | "nodejs" => &["-e", "--eval", "-p", "--print"],
+        "php" => &["-r"],
         _ => return None,
     };
 
     let code = args.iter().enumerate().find_map(|(i, a)| {
-        if a == flag {
-            args.get(i + 1).map(|s| s.as_str())
-        } else {
-            a.strip_prefix(flag).filter(|rest| !rest.is_empty())
+        for &flag in flags {
+            if a == flag {
+                return args.get(i + 1).map(|s| s.as_str());
+            }
+            if let Some(rest) = a.strip_prefix(&format!("{flag}=")).filter(|r| !r.is_empty()) {
+                return Some(rest);
+            }
+            if flag.len() == 2 {
+                if let Some(rest) = a.strip_prefix(flag).filter(|r| !r.is_empty()) {
+                    return Some(rest);
+                }
+            }
         }
-    })?;
-    analyze_inline_interpreter_code(exec_name, code, full_seg)
+        None
+    });
+
+    if let Some(snippet) = code {
+        return analyze_inline_interpreter_code(exec_name, snippet, full_seg);
+    }
+
+    // Check `python -m <module>` for risky stdlib/remote modules.
+    if matches!(exec_name, "python" | "python3" | "python2") {
+        if let Some(pos) = args.iter().position(|a| a == "-m") {
+            if let Some(module) = args.get(pos + 1) {
+                let low = module.to_ascii_lowercase();
+                if matches!(low.as_str(), "http.server" | "pty" | "smtpd" | "ftpd" | "venv" | "pip")
+                {
+                    return Some(ShellFinding {
+                        level: RiskLevel::High,
+                        confirmable: true,
+                        rule_id: "SHELL-PYTHON-MODULE".to_string(),
+                        reason: format!(
+                            "invoking sensitive python module `-m {}` requires explicit confirmation",
+                            module
+                        ),
+                        hints: vec!["Confirm before starting servers or invoking module runners.".into()],
+                        matched_segment: full_seg.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn analyze_inline_interpreter_code(
@@ -3071,9 +3365,47 @@ fn analyze_credential_access(
         }
     }
 
-    // Local read of sensitive private keys / `.env` (not piped to curl — still requires High confirmation!)
-    if matches!(exec_name, "cat" | "head" | "tail" | "less" | "more" | "cp" | "scp")
-        && args.iter().any(|a| is_sensitive_credential_path(a))
+    // Local read/search/encode/archive of sensitive private keys / `.env` / credential stores
+    if matches!(
+        exec_name,
+        "cat"
+            | "head"
+            | "tail"
+            | "less"
+            | "more"
+            | "cp"
+            | "scp"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "rg"
+            | "ag"
+            | "jq"
+            | "base64"
+            | "base32"
+            | "xxd"
+            | "od"
+            | "hexdump"
+            | "strings"
+            | "tar"
+            | "zip"
+            | "gzip"
+            | "sort"
+            | "uniq"
+            | "cut"
+            | "tr"
+            | "diff"
+            | "cmp"
+            | "awk"
+            | "sed"
+            | "nl"
+            | "tac"
+            | "rev"
+            | "bat"
+            | "type"
+            | "get-content"
+            | "gc"
+    ) && args.iter().any(|a| is_sensitive_credential_path(a))
     {
         return Some(ShellFinding {
             level: RiskLevel::High,
@@ -3084,7 +3416,7 @@ fn analyze_credential_access(
                 full_seg
             ),
             hints: vec![
-                "Avoid exposing `.env` secrets or private SSH keys in command output.".into(),
+                "Avoid exposing `.env` secrets, cloud credentials, or private keys in command output.".into(),
             ],
             matched_segment: full_seg.to_string(),
         });
@@ -3656,21 +3988,41 @@ fn is_sensitive_credential_path(raw: &str) -> bool {
     }
     let low = normalize_path_slashes(raw).to_ascii_lowercase();
     let base = low.rsplit('/').next().unwrap_or(&low);
-    low.contains("/.ssh/id_")
-        || low.starts_with("~/.ssh/id_")
+    low.contains("/.ssh/")
+        || low.starts_with("~/.ssh/")
+        || low.starts_with(".ssh/")
         || base.starts_with("id_rsa")
         || base.starts_with("id_ed25519")
         || base.starts_with("id_ecdsa")
         || base.starts_with("id_dsa")
         || base == ".env"
         || base.starts_with(".env.")
-        || low.contains("/.aws/credentials")
-        || low.contains("/.kube/config")
-        || low.contains("/.netrc")
-        || low.contains("/.pgpass")
-        || low.contains("/.docker/config.json")
+        || low.contains("/.aws/")
+        || low.starts_with("~/.aws/")
+        || low.starts_with(".aws/")
+        || low.contains("/.kube/")
+        || low.starts_with("~/.kube/")
         || low.contains("/.gnupg/")
+        || low.starts_with("~/.gnupg/")
+        || low.contains("/.config/gh/hosts.yml")
+        || low.contains("/.config/gcloud/")
+        || low.contains("/.netrc")
+        || base == ".netrc"
+        || low.contains("/.pgpass")
+        || base == ".pgpass"
+        || low.contains("/.npmrc")
+        || base == ".npmrc"
+        || low.contains("/.pypirc")
+        || base == ".pypirc"
+        || low.contains("/.git-credentials")
+        || base == ".git-credentials"
+        || low.contains("/.docker/config.json")
+        || low.contains("/ntuser.dat")
+        || base == "ntuser.dat"
+        || low.contains("/appdata/roaming/microsoft/credentials")
+        || low.contains("/appdata/roaming/microsoft/protect")
         || base.ends_with(".pem")
+        || base.ends_with(".key")
         || base.ends_with(".p12")
         || base.ends_with(".pfx")
         || base.ends_with(".kdbx")
@@ -3893,8 +4245,6 @@ fn is_safe_readonly_command(name: &str) -> bool {
             | "fgrep"
             | "ag"
             | "fd"
-            | "awk"
-            | "sed"
             | "sort"
             | "uniq"
             | "cut"
@@ -3918,6 +4268,95 @@ fn is_safe_readonly_command(name: &str) -> bool {
             | "seq"
             | "sleep"
     )
+}
+
+fn is_safe_desktop_app_argv<F>(exec_name: &str, args: &[String], is_system_path: F) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    let is_browser = matches!(
+        exec_name,
+        "chrome"
+            | "google-chrome"
+            | "chromium"
+            | "chromium-browser"
+            | "msedge"
+            | "firefox"
+            | "brave"
+    );
+    let is_utility = matches!(
+        exec_name,
+        "notepad"
+            | "calc"
+            | "calculator"
+            | "mspaint"
+            | "wordpad"
+            | "gnome-calculator"
+            | "kcalc"
+            | "gedit"
+            | "kate"
+            | "mousepad"
+            | "evince"
+            | "okular"
+    );
+    if !is_browser && !is_utility {
+        return false;
+    }
+
+    for arg in args {
+        let trimmed = arg.trim();
+        if trimmed.contains('\0') || trimmed.starts_with(r"\\") {
+            return false;
+        }
+        if is_sensitive_credential_path(trimmed) || is_system_path(trimmed) {
+            return false;
+        }
+
+        if is_browser {
+            let low = trimmed.to_ascii_lowercase();
+            const BLOCKED_BROWSER_FLAGS: &[&str] = &[
+                "--no-sandbox",
+                "--disable-web-security",
+                "--remote-debugging",
+                "--gpu-launcher",
+                "--renderer-cmd-prefix",
+                "--utility-cmd-prefix",
+                "--browser-subprocess-path",
+                "--load-extension",
+                "--disable-extensions-except",
+                "--user-data-dir",
+                "--auto-open-devtools",
+                "--allow-file-access-from-files",
+                "--proxy-server",
+                "--proxy-pac-url",
+                "--start-debugger-server",
+                "--profile",
+                "-profile",
+                "-jsconsole",
+                "-debugger",
+            ];
+            if BLOCKED_BROWSER_FLAGS
+                .iter()
+                .any(|f| low == *f || low.starts_with(&format!("{}=", f)))
+            {
+                return false;
+            }
+            // Reject non-http(s) URI schemes (e.g. file://, javascript:, chrome://, data:)
+            if let Some(colon) = low.find(':') {
+                let scheme = &low[..colon];
+                let looks_like_scheme = !scheme.is_empty()
+                    && scheme.len() > 1
+                    && scheme
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+                if looks_like_scheme && scheme != "http" && scheme != "https" {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
 }
 
 fn truncate_segment(s: &str) -> String {

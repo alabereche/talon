@@ -163,8 +163,9 @@ impl UiActionRequest {
 
     /// Produces a deterministic canonical representation for confirmation fingerprint binding.
     ///
-    /// Sensitive text typed into password fields is replaced by its length marker to prevent
-    /// plaintext secrets from leaking into summaries while keeping the fingerprint bound.
+    /// Sensitive text typed into password fields or containing secret material is hashed
+    /// (`[REDACTED:len=...:h=...]`) so plaintext secrets never appear in canonical keys while
+    /// keeping the cryptographic fingerprint strictly bound to the exact payload.
     pub fn canonical_action_key(&self) -> String {
         let target_desc = match &self.target {
             Some(n) => format!(
@@ -182,7 +183,18 @@ impl UiActionRequest {
             None => "win=none".to_string(),
         };
         let hk = self.hotkey.as_deref().unwrap_or("");
-        let txt = self.text.as_deref().unwrap_or("");
+        let raw_txt = self.text.as_deref().unwrap_or("");
+        let txt = if !raw_txt.is_empty()
+            && (evaluate_secret_field(self).is_some()
+                || evaluate_typed_secret_leak(raw_txt, self.window.as_ref()).is_some())
+        {
+            let mut h = talon_core::crypto::Sha256::new();
+            h.update(b"TALON-UI-SECRET-TXT-V1\0");
+            h.update(raw_txt.as_bytes());
+            format!("[REDACTED:len={}:h={}]", raw_txt.len(), h.finalize_hex())
+        } else {
+            raw_txt.to_string()
+        };
         let siblings = self.sibling_labels.join(";");
         format!(
             "act={}|{}|{}|hk={}|txt={}|sib={}",
@@ -429,12 +441,16 @@ pub fn normalize_bilingual_text(input: &str) -> String {
     let mut last_space = true;
 
     for ch in input.chars() {
-        // Strip zero-width, BOM, BiDi marks, Arabic diacritics (tashkeel), and tatweel.
+        // Strip zero-width, soft hyphen, ALM, BOM, BiDi marks, Arabic diacritics (tashkeel), and tatweel.
         if matches!(
             ch,
-            '\u{0640}'
+            '\u{00AD}'
+                | '\u{0610}'..='\u{061A}'
+                | '\u{061C}'
+                | '\u{0640}'
                 | '\u{064B}'..='\u{065F}'
                 | '\u{0670}'
+                | '\u{06D6}'..='\u{06ED}'
                 | '\u{200B}'..='\u{200F}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
@@ -446,9 +462,8 @@ pub fn normalize_bilingual_text(input: &str) -> String {
         let mapped = match ch {
             'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
             'ة' => 'ه',
-            'ى' => 'ي',
+            'ى' | 'ئ' => 'ي',
             'ؤ' => 'و',
-            'ئ' => 'ي',
             c if c.is_ascii_alphanumeric() => c.to_ascii_lowercase(),
             c if c.is_alphabetic() => c,
             _ => ' ',
@@ -628,10 +643,12 @@ const SECRET_FIELD_PHRASES: &[&str] = &[
 
 /// Browser toolbar chrome icons (e.g. Chrome's pinned "Google Password Manager - pinned"
 /// button at the top-right toolbar) must not taint unrelated webpage links or the address bar
-/// when inspected as sibling labels.
+/// when inspected as sibling labels. Requires exact or prefix match (never matches arbitrary
+/// prompts like "Enter password manager master password").
 fn is_browser_chrome_password_ui(norm_label: &str) -> bool {
     const TOOLBAR_CHROME_LABELS: &[&str] = &[
         "google password manager",
+        "google password manager pinned",
         "password manager",
         "passwords and autofill",
         "manage passwords",
@@ -640,7 +657,7 @@ fn is_browser_chrome_password_ui(norm_label: &str) -> bool {
     ];
     TOOLBAR_CHROME_LABELS
         .iter()
-        .any(|&lbl| norm_label.contains(lbl))
+        .any(|&lbl| norm_label == lbl || norm_label == format!("{lbl} pinned"))
 }
 
 fn evaluate_secret_field(req: &UiActionRequest) -> Option<UiAssessment> {
@@ -675,8 +692,6 @@ fn evaluate_secret_field(req: &UiActionRequest) -> Option<UiAssessment> {
                 continue;
             }
             if let Some(p) = find_matching_phrase(&norm_sib, SECRET_FIELD_PHRASES) {
-                // Only treat sibling secret label as protecting an actual editable/input control
-                // (or a read action), never unrelated webpage links/text/panels during clicks.
                 let relevant_role = match req.action {
                     UiActionKind::Click | UiActionKind::DoubleClick | UiActionKind::RightClick => {
                         req.target.as_ref().is_some_and(|n| {
@@ -740,7 +755,7 @@ fn evaluate_secret_field(req: &UiActionRequest) -> Option<UiAssessment> {
             ),
             hints: vec![
                 "Prefer letting the human enter passwords, OTP codes, CVVs, or secret keys directly.".to_string(),
-                "Approve via safety_confirm or the Control Center UI only if automated entry is strictly intended.".to_string(),
+                "Approve out-of-band in the authenticated Control Center UI only if automated entry is strictly intended.".to_string(),
             ],
             matched_phrase,
         }),
@@ -922,10 +937,6 @@ fn evaluate_irreversible_ui_action(req: &UiActionRequest) -> Option<UiAssessment
         return None;
     }
 
-    // Build combined searchable corpora:
-    // 1. Direct target text (name + value)
-    // 2. Sibling labels
-    // 3. Window title (applied when clicking a generic affirmative button or dialog itself)
     let mut direct_parts = Vec::new();
     if let Some(ref node) = req.target {
         if !node.name.is_empty() {
@@ -962,7 +973,6 @@ fn evaluate_irreversible_ui_action(req: &UiActionRequest) -> Option<UiAssessment
         return None;
     }
 
-    // Check highest-severity categories first.
     if let Some(phrase) = find_matching_phrase(&combined, PERMANENT_DELETE_PHRASES) {
         return Some(UiAssessment {
             level: RiskLevel::CriticalBlocked,
@@ -974,7 +984,7 @@ fn evaluate_irreversible_ui_action(req: &UiActionRequest) -> Option<UiAssessment
             ),
             hints: vec![
                 "Verify backups exist before permanently deleting data or emptying trash.".to_string(),
-                "Explicit human confirmation via Control Center UI or safety_confirm is required.".to_string(),
+                "Explicit human confirmation in the authenticated Control Center UI is required.".to_string(),
             ],
             matched_phrase: Some(phrase),
         });
@@ -991,7 +1001,7 @@ fn evaluate_irreversible_ui_action(req: &UiActionRequest) -> Option<UiAssessment
             ),
             hints: vec![
                 "Double-check recipient, currency, and exact amount before confirming any financial transaction.".to_string(),
-                "Explicit human confirmation via Control Center UI or safety_confirm is required.".to_string(),
+                "Explicit human confirmation in the authenticated Control Center UI is required.".to_string(),
             ],
             matched_phrase: Some(phrase),
         });
@@ -1008,7 +1018,7 @@ fn evaluate_irreversible_ui_action(req: &UiActionRequest) -> Option<UiAssessment
             ),
             hints: vec![
                 "Avoid disabling firewalls, antivirus protection, or granting broad admin/root access.".to_string(),
-                "Explicit human confirmation is required to proceed.".to_string(),
+                "Explicit human confirmation in the authenticated Control Center UI is required to proceed.".to_string(),
             ],
             matched_phrase: Some(phrase),
         });
@@ -1046,6 +1056,7 @@ fn canonical_hotkey_parts(hotkey: &str) -> Vec<String> {
             "super" | "cmd" | "command" | "win" | "windows" | "gui" | "lsuper" | "rsuper"
             | "super_l" | "super_r" => "super".to_string(),
             "delete" | "del" => "delete".to_string(),
+            "escape" | "esc" => "escape".to_string(),
             "sysrq" | "sys_req" | "print" | "printscreen" | "prtsc" => "sysrq".to_string(),
             other => other.to_string(),
         })
@@ -1109,6 +1120,46 @@ fn evaluate_hotkey(
                 hotkey
             ),
             hints: vec!["Switching Linux TTYs disrupts the desktop session.".to_string()],
+            matched_phrase: Some(hotkey.to_string()),
+        });
+    }
+
+    // Super+R / Win+R -> OS Run dialog (bypasses shell_exec guard!)
+    if has("super") && has("r") && !has("ctrl") && !has("alt") {
+        return Some(UiAssessment {
+            level: RiskLevel::High,
+            confirmable: true,
+            rule_id: "UI-HOTKEY-OS-RUN".to_string(),
+            reason: "Super+R / Win+R opens the OS Run launcher bypassing shell policy inspection"
+                .to_string(),
+            hints: vec![
+                "Use audited `app_launch` or `shell_exec` tools instead of opening the Run dialog."
+                    .to_string(),
+            ],
+            matched_phrase: Some(hotkey.to_string()),
+        });
+    }
+
+    // Ctrl+Shift+Esc -> OS Task Manager (process termination surface)
+    if has("ctrl") && has("shift") && has("escape") {
+        return Some(UiAssessment {
+            level: RiskLevel::High,
+            confirmable: true,
+            rule_id: "UI-HOTKEY-TASK-MANAGER".to_string(),
+            reason: "Ctrl+Shift+Esc opens OS Task Manager and requires confirmation".to_string(),
+            hints: vec!["Confirm before automating Task Manager actions.".to_string()],
+            matched_phrase: Some(hotkey.to_string()),
+        });
+    }
+
+    // Ctrl+Shift+Delete -> Clear browser history/cookies/site data
+    if has("ctrl") && has("shift") && has("delete") {
+        return Some(UiAssessment {
+            level: RiskLevel::High,
+            confirmable: true,
+            rule_id: "UI-HOTKEY-CLEAR-DATA".to_string(),
+            reason: "Ctrl+Shift+Delete opens browser/application data deletion dialog".to_string(),
+            hints: vec!["Confirm before clearing session or browsing data.".to_string()],
             matched_phrase: Some(hotkey.to_string()),
         });
     }

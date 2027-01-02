@@ -24,11 +24,11 @@ pub mod wav;
 use std::fmt;
 
 pub use dsp::{
-    apply_window, compute_snr_db, de_emphasis, denoise_pcm, denoise_pcm_with_config,
-    dominant_frequency_hz, fft_in_place, hann_window, hann_window_periodic, ifft_in_place,
-    magnitude_spectrum, power_spectrum, pre_emphasis, real_fft_padded, rms_dbfs, rms_energy,
-    spectral_flatness, sqrt_hann_window, zero_crossing_rate, Complex, DenoiseConfig, DspError,
-    FrameMetrics, SpeechSegment, VadConfig, VadEngine, DEFAULT_PRE_EMPHASIS_COEFF, MIN_DBFS,
+    compute_snr_db, de_emphasis, denoise_pcm, denoise_pcm_with_config, dominant_frequency_hz,
+    fft_in_place, hann_window, ifft_in_place, power_spectrum, pre_emphasis, real_fft_padded,
+    rms_dbfs, rms_energy, spectral_flatness, sqrt_hann_window, zero_crossing_rate, Complex,
+    DenoiseConfig, DspError, FrameMetrics, SpeechSegment, VadConfig, VadEngine,
+    DEFAULT_PRE_EMPHASIS_COEFF, MAX_FFT_SIZE, MIN_DBFS,
 };
 pub use intent::{
     compile_voice_command, detect_language, is_emergency_stop, json_escape, normalize_arabic,
@@ -41,7 +41,8 @@ pub use stt::{
 };
 pub use wav::{
     decode_wav, encode_wav, f32_to_i16, generate_synthetic_speech, i16_to_f32, read_wav_file,
-    write_wav_file, DeterministicRng, SyntheticSegment, WavAudio, WavError,
+    write_wav_file, DeterministicRng, SyntheticSegment, WavAudio, WavError, MAX_SAMPLE_RATE,
+    MAX_WAV_SAMPLES, MIN_SAMPLE_RATE,
 };
 
 /// Unified error type returned by [`VoicePipeline`].
@@ -421,16 +422,24 @@ impl VoicePipeline {
         pcm16: &[i16],
         sample_rate: u32,
     ) -> Result<(AudioTelemetry, Vec<SpeechSegment>, u32), VoiceError> {
-        if sample_rate == 0 {
+        if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
             return Err(VoiceError::Wav(WavError::InvalidSampleRate(sample_rate)));
         }
-        let target_sr = if self.config.target_sample_rate == 0 {
-            16_000
-        } else {
+        if pcm16.len() > MAX_WAV_SAMPLES {
+            return Err(VoiceError::Wav(WavError::InvalidDataLength(format!(
+                "PCM sample count {} exceeds maximum allowed {}",
+                pcm16.len(),
+                MAX_WAV_SAMPLES
+            ))));
+        }
+        let target_sr = if (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&self.config.target_sample_rate) {
             self.config.target_sample_rate
+        } else {
+            16_000
         };
 
-        let input_duration_ms = ((pcm16.len() as u64) * 1000 / (sample_rate as u64)) as u32;
+        let input_duration_ms =
+            ((pcm16.len() as u64) * 1000 / (sample_rate as u64)).min(u32::MAX as u64) as u32;
         let resampled = if sample_rate != target_sr {
             let wav = WavAudio::new(sample_rate, 1, pcm16.to_vec())?;
             wav.resample_mono_i16(target_sr)?
@@ -560,15 +569,15 @@ mod tests {
 
         let plan = output.plan.as_ref().unwrap();
         assert_eq!(plan.steps.len(), 3);
-        assert_eq!(plan.steps[0].tool, "talon_launch_app");
-        assert_eq!(plan.steps[1].tool, "talon_type_text");
-        assert_eq!(plan.steps[2].tool, "talon_press_key");
+        assert_eq!(plan.steps[0].tool, "app_launch");
+        assert_eq!(plan.steps[1].tool, "keyboard_type");
+        assert_eq!(plan.steps[2].tool, "keyboard_hotkey");
 
         let json = output.to_json();
         assert!(json.contains("\"stt_backend\":\"mock-stt\""));
-        assert!(json.contains("\"talon_launch_app\""));
-        assert!(json.contains("\"talon_type_text\""));
-        assert!(json.contains("\"talon_press_key\""));
+        assert!(json.contains("\"app_launch\""));
+        assert!(json.contains("\"keyboard_type\""));
+        assert!(json.contains("\"keyboard_hotkey\""));
         assert!(json.contains("\"denoised\":true"));
     }
 
@@ -700,52 +709,52 @@ mod tests {
         let pipeline = VoicePipeline::new();
         let matrix: &[(&str, &str, bool)] = &[
             // Kill-switches (10)
-            ("توقف", "talon_emergency_stop", true),
-            ("قِف!", "talon_emergency_stop", true),
-            ("أَوْقِف", "talon_emergency_stop", true),
-            ("إِلْغَاء", "talon_emergency_stop", true),
-            ("بس", "talon_emergency_stop", true),
-            ("stop", "talon_emergency_stop", true),
-            ("halt", "talon_emergency_stop", true),
-            ("abort", "talon_emergency_stop", true),
-            ("cancel now", "talon_emergency_stop", true),
-            ("kill switch", "talon_emergency_stop", true),
+            ("توقف", "kill_switch", true),
+            ("قِف!", "kill_switch", true),
+            ("أَوْقِف", "kill_switch", true),
+            ("إِلْغَاء", "kill_switch", true),
+            ("بس", "kill_switch", true),
+            ("stop", "kill_switch", true),
+            ("halt", "kill_switch", true),
+            ("abort", "kill_switch", true),
+            ("cancel now", "kill_switch", true),
+            ("kill switch", "kill_switch", true),
             // App launches (6)
-            ("افتح المتصفح", "talon_launch_app", false),
-            ("افتح الطرفية", "talon_launch_app", false),
-            ("افتح الملفات", "talon_launch_app", false),
-            ("open firefox", "talon_launch_app", false),
-            ("launch terminal", "talon_launch_app", false),
-            ("open calculator", "talon_launch_app", false),
+            ("افتح المتصفح", "app_launch", false),
+            ("افتح الطرفية", "app_launch", false),
+            ("افتح الملفات", "app_launch", false),
+            ("open firefox", "app_launch", false),
+            ("launch terminal", "app_launch", false),
+            ("open calculator", "app_launch", false),
             // Clicking & targeting (6)
-            ("اضغط على حفظ", "talon_click", false),
-            ("انقر على زر الإرسال", "talon_click", false),
-            ("اضغط رقم 5", "talon_click", false),
-            ("click submit", "talon_click", false),
-            ("click #12", "talon_click", false),
-            ("double click file", "talon_click", false),
+            ("اضغط على حفظ", "click_element", false),
+            ("انقر على زر الإرسال", "click_element", false),
+            ("اضغط رقم 5", "click_element", false),
+            ("click submit", "click_element", false),
+            ("click #12", "click_element", false),
+            ("double click file", "click_element", false),
             // Typing (2)
-            ("اكتب مرحبا بالعالم", "talon_type_text", false),
-            ("type hello world", "talon_type_text", false),
+            ("اكتب مرحبا بالعالم", "keyboard_type", false),
+            ("type hello world", "keyboard_type", false),
             // Hotkeys & navigation (8)
-            ("انسخ", "talon_hotkey", false),
-            ("الصق", "talon_hotkey", false),
-            ("احفظ", "talon_hotkey", false),
-            ("تراجع", "talon_hotkey", false),
-            ("اغلق النافذة", "talon_hotkey", false),
-            ("انزل للأسفل", "talon_scroll", false),
-            ("اصعد للأعلى", "talon_scroll", false),
-            ("switch window", "talon_switch_window", false),
+            ("انسخ", "keyboard_hotkey", false),
+            ("الصق", "keyboard_hotkey", false),
+            ("احفظ", "keyboard_hotkey", false),
+            ("تراجع", "keyboard_hotkey", false),
+            ("اغلق النافذة", "keyboard_hotkey", false),
+            ("انزل للأسفل", "mouse_scroll", false),
+            ("اصعد للأعلى", "mouse_scroll", false),
+            ("switch window", "keyboard_hotkey", false),
             // Screen inspection & safety (6)
-            ("اقرأ الشاشة", "talon_inspect_screen", false),
-            ("ماذا على الشاشة", "talon_inspect_screen", false),
-            ("خذ لقطة شاشة", "talon_screenshot", false),
-            ("inspect screen", "talon_inspect_screen", false),
-            ("screenshot", "talon_screenshot", false),
-            ("verify audit", "talon_verify_audit", false),
+            ("اقرأ الشاشة", "desktop_inspect", false),
+            ("ماذا على الشاشة", "desktop_inspect", false),
+            ("خذ لقطة شاشة", "screen_capture", false),
+            ("inspect screen", "desktop_inspect", false),
+            ("screenshot", "screen_capture", false),
+            ("verify audit", "audit_verify", false),
             // Agent delegation (2)
-            ("رتب الملفات حسب التاريخ ولخص أهم النتائج", "talon_delegate_agent", false),
-            ("summarize the open document into three bullet points", "talon_delegate_agent", false),
+            ("رتب الملفات حسب التاريخ ولخص أهم النتائج", "delegate_to_agent", false),
+            ("summarize the open document into three bullet points", "delegate_to_agent", false),
         ];
 
         assert!(matrix.len() >= 35);
